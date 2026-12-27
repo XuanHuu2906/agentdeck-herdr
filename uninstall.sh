@@ -2,7 +2,6 @@
 set -euo pipefail
 
 DRY_RUN=0
-KEEP_DATA=1
 PURGE=0
 ASSUME_YES=0
 
@@ -25,8 +24,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --dry-run) DRY_RUN=1; shift ;;
-    --keep-data) KEEP_DATA=1; PURGE=0; shift ;;
-    --purge) PURGE=1; KEEP_DATA=0; shift ;;
+    --keep-data) PURGE=0; shift ;;
+    --purge) PURGE=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac

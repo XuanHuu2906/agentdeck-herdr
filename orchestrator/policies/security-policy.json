@@ -1,0 +1,25 @@
+{
+  "version": "1.0.0",
+  "invariants": {
+    "allow_wildcard_permissions": false,
+    "allow_full_access": false,
+    "allow_auto_workspace_trust": false,
+    "allow_force_send": false,
+    "modify_global_cli_configs": false,
+    "copy_mcp_into_projects": false,
+    "auto_kill_existing_sessions": false,
+    "close_blocked_agents": false
+  },
+  "mcp": {
+    "server_name": "herdr-parent-report",
+    "allowed_tools": ["report_to_parent"],
+    "codex_flag": "--no-daemon",
+    "antigravity_flag": "--no-server",
+    "antigravity_plugin_tool_rule": "mcp(herdr-parent-report_herdr-parent-report/report_to_parent)"
+  },
+  "isolation_notes": {
+    "routing": "Verified via Linux /proc/<pid>/stat ancestry + starttime monotonicity + herdr-core parent lookup.",
+    "filesystem_codex": "Default workspace-write sandbox blocks cross-project writes at kernel level; reads in $HOME remain readable unless containerized.",
+    "filesystem_antigravity": "Relies on working directory compliance and permission prompts unless launched with --sandbox or container isolation."
+  }
+}

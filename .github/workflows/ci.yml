@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Shell syntax & ShellCheck
+        run: |
+          bash -n install.sh uninstall.sh update.sh doctor.sh scripts/build-release.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning install.sh uninstall.sh update.sh doctor.sh scripts/build-release.sh
+          fi
+
+      - name: Python syntax & JSON validation
+        run: |
+          python3 -m py_compile orchestrator/orch_lib/*.py orchestrator/launchers/agentdeck-orch mcp/herdr_parent_report_mcp/*.py
+          python3 -c 'import json, glob; [json.load(open(f)) for f in glob.glob("orchestrator/*/*.json") + glob.glob("desktop/*/*.json") + glob.glob("desktop/*/*/*.json") + glob.glob("config/*/*.json")]'
+
+      - name: Run MCP unit and integration tests
+        run: PYTHONPATH=mcp python3 -m unittest discover -s mcp/tests -v
+
+      - name: Run Orchestrator, Installer, and Security test suites
+        run: |
+          PYTHONPATH=orchestrator python3 -m unittest discover -s tests/unit -v
+          PYTHONPATH=orchestrator python3 -m unittest discover -s tests/integration -v
+          PYTHONPATH=orchestrator python3 -m unittest discover -s tests/installer -v
+          PYTHONPATH=orchestrator python3 -m unittest discover -s tests/security -v
+
+      - name: Build release archive smoke test
+        run: |
+          ./scripts/build-release.sh
+          (cd dist && sha256sum -c SHA256SUMS)

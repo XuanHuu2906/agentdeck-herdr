@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "herdr-parent-report-mcp"
+version = "0.1.0"
+description = "Least-privilege local stdio MCP server allowing a Herdr child agent to report only to its verified parent."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+herdr-parent-report-mcp = "herdr_parent_report_mcp.__main__:main"

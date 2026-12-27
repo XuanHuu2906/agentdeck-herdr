@@ -1,0 +1,1866 @@
+#!/usr/bin/env python3
+"""AgentDeck Orchestrator CLI (stdlib-only, XDG-portable, least-privilege)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ORCH_ROOT = Path(__file__).resolve().parents[1]
+if str(ORCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(ORCH_ROOT))
+
+from orch_lib import discovery as lib_discovery
+from orch_lib import git_mgr as lib_git
+from orch_lib import memory as lib_memory
+from orch_lib import paths as lib_paths
+from orch_lib import roles as lib_roles
+from orch_lib import storage as lib_storage
+from orch_lib import tasks as lib_tasks
+
+CONFIG_DIR = lib_paths.config_dir()
+DATA_DIR = lib_paths.data_dir()
+STATE_DIR = lib_paths.state_dir()
+CONFIG_FILE = CONFIG_DIR / "config.json"
+BACKUP_FILE = STATE_DIR / "backups" / "config.json.bak"
+PROJECTS_FILE = CONFIG_DIR / "projects.json"
+QUEUE_FILE = STATE_DIR / "queue.json"
+COMPLETED_FILE = STATE_DIR / "completed.json"
+POLICY_FILE = lib_paths.policies_dir() / "security-policy.json"
+PROFILES_FILE = lib_paths.policies_dir() / "execution-profiles.json"
+DEFAULTS_FILE = lib_paths.defaults_dir() / "config.json"
+TEMPLATES_DIR = lib_paths.templates_dir()
+LOGS_DIR = STATE_DIR / "logs"
+
+SAFE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+KNOWN_AGENT_PROCS = frozenset(
+    {"agy", "codex", "codex-code-mode", "craft-anything-", "headroom", "python3", "bash", "sh", "zsh", "fish"}
+)
+
+
+def _load_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
+    if not path.exists():
+        if path == CONFIG_FILE and DEFAULTS_FILE.exists():
+            return json.loads(DEFAULTS_FILE.read_text(encoding="utf-8"))
+        return dict(default)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _effective_mcp_dir(cfg: dict[str, Any]) -> Path:
+    raw = cfg.get("mcp_server_dir")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return lib_paths.mcp_dir().resolve()
+
+
+def _effective_python(cfg: dict[str, Any]) -> str:
+    return str(cfg.get("python_bin") or lib_paths.python_executable())
+
+
+def _effective_audit_log(cfg: dict[str, Any]) -> str:
+    return str(cfg.get("audit_log") or (LOGS_DIR / "mcp-audit.jsonl"))
+
+
+def _save_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _log_event(cfg: dict[str, Any], event: str, **fields: Any) -> None:
+    log_path = Path(cfg.get("orchestrator_log", str(LOGS_DIR / "orchestrator.jsonl")))
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"timestamp_ms": int(time.time() * 1000), "event": event, **fields}
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, separators=(",", ":"), ensure_ascii=False) + "\n")
+
+
+def _resolve_bin(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    local = Path.home() / ".local" / "bin" / name
+    return str(local) if local.exists() else name
+
+
+def _run_cmd(args: list[str], *, timeout_s: float = 15.0) -> subprocess.CompletedProcess[str]:
+    resolved = [_resolve_bin(args[0]), *args[1:]] if args else args
+    return subprocess.run(resolved, capture_output=True, text=True, shell=False, timeout=timeout_s, check=False)
+
+
+def _hc_live_terminals() -> list[dict[str, Any]]:
+    proc = _run_cmd(["hc", "ls", "--json"])
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "hc ls failed")
+    data = json.loads(proc.stdout)
+    results: list[dict[str, Any]] = []
+    for item in data.get("terminals", []):
+        if item.get("state") != "live":
+            continue
+        addr = item.get("address")
+        if not addr:
+            continue
+        detail = _run_cmd(["hc", "get", addr, "--json"])
+        if detail.returncode == 0:
+            try:
+                results.append(json.loads(detail.stdout))
+                continue
+            except json.JSONDecodeError:
+                pass
+        results.append(item)
+    return results
+
+
+def _read_cpu_usage_percent() -> float | None:
+    """Computes host CPU utilization (%) over a brief 80ms /proc/stat sample (no external tools)."""
+    try:
+        def _sample() -> tuple[int, int]:
+            line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+            nums = [int(x) for x in line.split()[1:9]]
+            idle = nums[3] + nums[4]
+            total = sum(nums)
+            return idle, total
+        i1, t1 = _sample()
+        time.sleep(0.08)
+        i2, t2 = _sample()
+        dt = t2 - t1
+        if dt <= 0:
+            return None
+        return round(max(0.0, min(100.0, (1.0 - (i2 - i1) / dt) * 100.0)), 1)
+    except Exception:
+        return None
+
+
+def _mcp_verified_children(cfg: dict[str, Any]) -> set[str]:
+    """Reads audit log to see which child_ids have delivered a verified MCP report."""
+    verified: set[str] = set()
+    audit_path = Path(cfg.get("audit_log", str(LOGS_DIR / "mcp-audit.jsonl")))
+    if not audit_path.exists():
+        return verified
+    try:
+        for line in audit_path.read_text(encoding="utf-8").splitlines()[-200:]:
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("outcome") == "delivered" and isinstance(rec.get("child_id"), str):
+                verified.add(rec["child_id"])
+    except OSError:
+        pass
+    return verified
+
+
+def _read_memory_info() -> dict[str, float]:
+    info: dict[str, int] = {}
+    for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].endswith(":"):
+            info[parts[0][:-1]] = int(parts[1])
+    mem_total_mb = info.get("MemTotal", 0) / 1024.0
+    mem_avail_mb = info.get("MemAvailable", 0) / 1024.0
+    swap_total = info.get("SwapTotal", 0)
+    swap_free = info.get("SwapFree", 0)
+    swap_used_pct = ((swap_total - swap_free) / swap_total * 100.0) if swap_total > 0 else 0.0
+
+    psi_some_avg10 = 0.0
+    psi_path = Path("/proc/pressure/memory")
+    if psi_path.exists():
+        for line in psi_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("some "):
+                for tok in line.split():
+                    if tok.startswith("avg10="):
+                        try:
+                            psi_some_avg10 = float(tok.split("=", 1)[1])
+                        except ValueError:
+                            pass
+    return {
+        "mem_total_mb": round(mem_total_mb, 1),
+        "mem_available_mb": round(mem_avail_mb, 1),
+        "swap_used_percent": round(swap_used_pct, 1),
+        "psi_some_avg10": round(psi_some_avg10, 2),
+    }
+
+
+def _verify_mcp_security(cfg: dict[str, Any], project_path: Path) -> None:
+    mcp_dir = _effective_mcp_dir(cfg)
+    if not mcp_dir.is_dir():
+        raise RuntimeError(f"MCP server directory not found: {mcp_dir}")
+    try:
+        mcp_dir.relative_to(project_path.resolve())
+        raise RuntimeError("Security violation: MCP server directory is inside the project directory.")
+    except ValueError:
+        pass
+    st = mcp_dir.stat()
+    if st.st_mode & stat.S_IWOTH:
+        raise RuntimeError(f"Security violation: MCP server directory is world-writable: {mcp_dir}")
+
+
+def _terminal_cwd(term: dict[str, Any]) -> str:
+    fg = term.get("foreground")
+    if isinstance(fg, dict) and isinstance(fg.get("cwd"), str):
+        return fg["cwd"]
+    return str(term.get("cwd") or "")
+
+
+def _terminal_status(term: dict[str, Any]) -> str | None:
+    st = term.get("status")
+    if isinstance(st, dict):
+        return st.get("state")
+    return st if isinstance(st, str) else None
+
+
+PLAIN_SHELL_PROCS = frozenset({"bash", "sh", "zsh", "fish", "dash", "ksh", "tcsh", "csh"})
+AI_CLI_PROCS = frozenset({"agy", "codex", "claude"})
+
+
+def _terminal_fg_name(term: dict[str, Any]) -> str:
+    fg = term.get("foreground")
+    if isinstance(fg, dict) and isinstance(fg.get("name"), str):
+        return fg["name"].strip().lower()
+    return ""
+
+
+def _is_running_ai_cli(term: dict[str, Any]) -> bool:
+    if term.get("state") in ("finished", "exited", "dead"):
+        return False
+    fg_name = _terminal_fg_name(term)
+    if _terminal_status(term) is not None:
+        return True
+    if fg_name in AI_CLI_PROCS:
+        return True
+    if fg_name in PLAIN_SHELL_PROCS:
+        return False
+    labels = term.get("labels") or {}
+    created_ms = term.get("created_ms")
+    if labels.get("herdr.orch.managed") == "1" and isinstance(created_ms, (int, float)):
+        if (time.time() * 1000 - created_ms) < 20000:
+            return True
+    return False
+
+
+def _is_active_agent(term: dict[str, Any]) -> bool:
+    return _is_running_ai_cli(term)
+
+
+def _is_valid_leader_for_project(term: dict[str, Any], project_name: str, proj_path: Path) -> bool:
+    if not _is_running_ai_cli(term) or term.get("parent") is not None:
+        return False
+    labels = term.get("labels") or {}
+    if labels.get("herdr.orch.managed") != "1" or labels.get("herdr.orch.role") != "leader":
+        return False
+    if labels.get("herdr.orch.project") != project_name:
+        return False
+    wt = labels.get("herdr.orch.worktree") or _terminal_cwd(term)
+    if not wt:
+        return False
+    try:
+        return Path(wt).resolve() == proj_path.resolve()
+    except OSError:
+        return False
+
+
+def _find_project_leader(live_terms: list[dict[str, Any]], project_name: str, proj_path: Path) -> dict[str, Any] | None:
+    for t in live_terms:
+        if _is_valid_leader_for_project(t, project_name, proj_path):
+            return t
+    return None
+
+
+def _find_existing_space_for_folder(proj_path: Path, space_name: str) -> str | None:
+    ls_proc = _run_cmd(["herdr-app", "ls"])
+    if ls_proc.returncode != 0:
+        return None
+    try:
+        spaces = json.loads(ls_proc.stdout).get("spaces", [])
+    except json.JSONDecodeError:
+        return None
+    resolved = proj_path.resolve()
+    for sp in spaces:
+        folder = sp.get("folder")
+        if folder:
+            try:
+                if Path(folder).resolve() == resolved:
+                    return sp.get("id")
+            except OSError:
+                pass
+    for sp in spaces:
+        if sp.get("name") == space_name:
+            return sp.get("id")
+    return None
+
+
+def _classify_agent_state(term: dict[str, Any]) -> str:
+    """Distinguishes 4 live agent states clearly."""
+    st = _terminal_status(term)
+    if st == "working":
+        return "reasoning"
+    if st == "blocked":
+        return "waiting"
+    if st == "idle":
+        return "idle"
+    if st == "done":
+        return "completed_alive"
+    return "unknown"
+
+
+def _measure_process_tree(root_pid: int | None) -> dict[str, Any]:
+    """Walks the full descendant process tree (shell + CLI + subprocesses + MCP) to measure RSS, PSS, and CPU."""
+    if not root_pid:
+        return {"rss_mb": None, "pss_mb": None, "cpu_percent": None, "process_count": 0, "processes": []}
+    proc = _run_cmd(["ps", "-eo", "pid,ppid,pcpu,rss,comm", "--no-headers"])
+    if proc.returncode != 0:
+        return {"rss_mb": None, "pss_mb": None, "cpu_percent": None, "process_count": 0, "processes": []}
+    children: dict[int, list[int]] = {}
+    meta: dict[int, tuple[float, int, str]] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            p, pp, pcpu, rss_kb = int(parts[0]), int(parts[1]), float(parts[2]), int(parts[3])
+        except ValueError:
+            continue
+        comm = parts[4].strip()
+        children.setdefault(pp, []).append(p)
+        meta[p] = (pcpu, rss_kb, comm)
+    if root_pid not in meta:
+        return {"rss_mb": None, "pss_mb": None, "cpu_percent": None, "process_count": 0, "processes": []}
+
+    seen: set[int] = set()
+    q = [root_pid]
+    total_rss_kb = 0
+    total_pss_kb = 0
+    pss_available = False
+    total_cpu = 0.0
+    procs: list[dict[str, Any]] = []
+    while q:
+        cur = q.pop(0)
+        if cur in seen or cur not in meta:
+            continue
+        seen.add(cur)
+        pcpu, rss_kb, comm = meta[cur]
+        pss_kb = rss_kb
+        smaps = Path(f"/proc/{cur}/smaps_rollup")
+        try:
+            if smaps.is_file():
+                for sline in smaps.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if sline.startswith("Pss:"):
+                        pss_kb = int(sline.split()[1])
+                        pss_available = True
+                    elif sline.startswith("Rss:"):
+                        rss_kb = int(sline.split()[1])
+        except OSError:
+            pass
+        total_rss_kb += rss_kb
+        total_pss_kb += pss_kb
+        total_cpu += pcpu
+        procs.append({"pid": cur, "comm": comm, "rss_mb": round(rss_kb / 1024.0, 2), "pss_mb": round(pss_kb / 1024.0, 2), "cpu_percent": pcpu})
+        q.extend(children.get(cur, []))
+    return {
+        "rss_mb": round(total_rss_kb / 1024.0, 2),
+        "pss_mb": round(total_pss_kb / 1024.0, 2) if pss_available else None,
+        "cpu_percent": round(total_cpu, 1),
+        "process_count": len(procs),
+        "processes": procs,
+    }
+
+
+def _unexpected_child_processes(root_pid: int | None) -> list[str]:
+    if not root_pid:
+        return []
+    proc = _run_cmd(["ps", "-eo", "pid,ppid,comm", "--no-headers"])
+    if proc.returncode != 0:
+        return []
+    children: dict[int, list[int]] = {}
+    comms: dict[int, str] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        p, pp, comm = int(parts[0]), int(parts[1]), parts[2].strip()
+        children.setdefault(pp, []).append(p)
+        comms[p] = comm
+    seen: set[int] = set()
+    q = [root_pid]
+    unexpected: list[str] = []
+    while q:
+        cur = q.pop(0)
+        if cur in seen or cur not in comms:
+            continue
+        seen.add(cur)
+        c = comms[cur]
+        if c not in KNOWN_AGENT_PROCS:
+            unexpected.append(c)
+        q.extend(children.get(cur, []))
+    return sorted(set(unexpected))
+
+
+def _resolve_profile(cfg: dict[str, Any], profile_name: str | None) -> tuple[str, dict[str, Any]]:
+    pdata = _load_json(PROFILES_FILE, {"default": "balanced", "profiles": {}})
+    name = profile_name or cfg.get("default_profile") or pdata.get("default", "balanced")
+    prof = pdata.get("profiles", {}).get(name)
+    if not prof:
+        raise ValueError(f"Unknown execution profile: {name}")
+    return name, prof
+
+
+def _check_budget(
+    cfg: dict[str, Any],
+    live_terms: list[dict[str, Any]],
+    *,
+    project_path: Path,
+    is_worker: bool,
+    profile_name: str | None = None,
+    allow_project_worker_override: bool = False,
+) -> tuple[bool, str | None, dict[str, Any]]:
+    limits = cfg["limits"]
+    mem = _read_memory_info()
+    live_agents = [t for t in live_terms if _is_active_agent(t)]
+    total_agents = len(live_agents)
+
+    active_cwds = {Path(_terminal_cwd(t)).resolve() for t in live_agents if _terminal_cwd(t)}
+    proj_resolved = project_path.resolve()
+    proj_workers = [
+        t
+        for t in live_agents
+        if t.get("parent") and Path(_terminal_cwd(t) or "/").resolve() == proj_resolved
+    ]
+
+    pname, prof = _resolve_profile(cfg, profile_name)
+    profile_worker_cap = prof.get("max_workers_per_project", limits["max_workers_per_project"])
+    if pname == "deep-review" and allow_project_worker_override:
+        effective_worker_cap = prof.get("max_workers_with_override", 3)
+    else:
+        effective_worker_cap = min(limits["max_workers_per_project"], profile_worker_cap)
+
+    snapshot = {
+        "profile": pname,
+        "live_agents": total_agents,
+        "max_active_agents": limits["max_active_agents"],
+        "active_projects": len(active_cwds),
+        "max_active_projects": limits["max_active_projects"],
+        "project_workers": len(proj_workers),
+        "effective_worker_cap": effective_worker_cap,
+        **mem,
+    }
+
+    # Profile check first for eco (never spawns worker — hard reject, do not enqueue)
+    if is_worker and not prof.get("allow_worker_spawn", True):
+        return False, f"profile_disallows_worker ({pname})", snapshot
+
+    # 1. Global max_active_agents has HIGHEST priority.
+    if total_agents >= limits["max_active_agents"]:
+        return False, f"max_active_agents reached ({total_agents}/{limits['max_active_agents']})", snapshot
+
+    # 2. Active projects limit.
+    if proj_resolved not in active_cwds and len(active_cwds) >= limits["max_active_projects"]:
+        return False, f"max_active_projects reached ({len(active_cwds)}/{limits['max_active_projects']})", snapshot
+
+    # 3. Workers per project limit (respecting profile cap & explicit override).
+    if is_worker and len(proj_workers) >= effective_worker_cap:
+        return (
+            False,
+            f"project_worker_limit reached ({len(proj_workers)}/{effective_worker_cap}, profile={pname})",
+            snapshot,
+        )
+
+    # 4. RAM, swap, and PSI memory pressure guard.
+    guard = cfg["memory_guard"]
+    if mem["mem_available_mb"] < guard["min_available_ram_mb"]:
+        return (
+            False,
+            f"low_available_ram ({mem['mem_available_mb']} MiB < {guard['min_available_ram_mb']} MiB)",
+            snapshot,
+        )
+    if mem["swap_used_percent"] > guard["max_swap_used_percent"]:
+        return (
+            False,
+            f"high_swap_pressure ({mem['swap_used_percent']}% > {guard['max_swap_used_percent']}%)",
+            snapshot,
+        )
+    if mem["psi_some_avg10"] > guard.get("max_psi_some_avg10", 25.0):
+        return (
+            False,
+            f"high_memory_psi (some avg10={mem['psi_some_avg10']})",
+            snapshot,
+        )
+
+    return True, None, snapshot
+
+
+def _is_completed(project: str, task_id: str) -> bool:
+    cdata = _load_json(COMPLETED_FILE, {"completed": {}})
+    return f"{project}:{task_id}" in cdata.get("completed", {})
+
+
+def _mark_completed(project: str, task_id: str, worker_id: str) -> None:
+    cdata = _load_json(COMPLETED_FILE, {"completed": {}})
+    cdata.setdefault("completed", {})[f"{project}:{task_id}"] = {
+        "worker": worker_id,
+        "completed_ms": int(time.time() * 1000),
+    }
+    _save_json(COMPLETED_FILE, cdata)
+
+
+def _enqueue_task(
+    cfg: dict[str, Any],
+    *,
+    project: str,
+    role: str,
+    parent: str | None,
+    task_id: str,
+    task: str,
+    profile: str,
+    allow_override: bool,
+    reason: str,
+) -> dict[str, Any]:
+    qdata = _load_json(QUEUE_FILE, {"queue": []})
+    # Avoid duplicate queued entries for the same (project, task_id)
+    for existing in qdata["queue"]:
+        if existing.get("project") == project and existing.get("task_id") == task_id:
+            return existing
+    now_ms = int(time.time() * 1000)
+    ttl_s = cfg.get("queue", {}).get("ttl_seconds", 600)
+    entry = {
+        "queue_id": f"q-{now_ms}",
+        "project": project,
+        "role": role,
+        "parent": parent,
+        "task_id": task_id,
+        "profile": profile,
+        "allow_override": allow_override,
+        "task_sha256": hashlib.sha256(task.encode("utf-8")).hexdigest()[:16],
+        "task": task,
+        "reason": reason,
+        "created_ms": now_ms,
+        "expires_ms": now_ms + int(ttl_s * 1000),
+    }
+    qdata["queue"].append(entry)
+    _save_json(QUEUE_FILE, qdata)
+    _log_event(cfg, "task_queued", queue_id=entry["queue_id"], project=project, role=role, task_id=task_id, reason=reason)
+    return entry
+
+
+def _resolve_worker_backend(role: str, project: str, provider_override: str | None = None) -> tuple[str, str, str]:
+    """Maps legacy or Phase 3.1 role IDs to (backend_kind, semantic_role_id, role_prompt_snippet)."""
+    legacy_map = {
+        "codex-worker": ("codex-worker", "backend-developer"),
+        "codex-reviewer": ("codex-reviewer", "code-reviewer"),
+        "agy-worker": ("agy-worker", "frontend-developer"),
+    }
+    if role in legacy_map:
+        backend, sem = legacy_map[role]
+        return backend, sem, ""
+
+    r = lib_roles.inspect_role(role, project=project)
+    if not r:
+        raise ValueError(f"Unknown role: {role}")
+    if not r.get("enabled", True):
+        raise ValueError(f"Role '{role}' is disabled.")
+    if role == "leader":
+        raise ValueError("Cannot spawn 'leader' as a sub-worker.")
+    prov = (provider_override or r.get("preferred_provider") or "codex").lower()
+    if prov == "claude":
+        raise ValueError("Provider 'claude' is not authenticated.")
+    if prov == "codex":
+        backend = "codex-reviewer" if r.get("read_only") else "codex-worker"
+    elif prov == "antigravity":
+        backend = "agy-worker"
+    else:
+        raise ValueError(f"Unsupported provider: {prov}")
+    return backend, role, lib_roles.render_single_role_prompt(role, project=project)
+
+
+def _spawn_worker_internal(
+    cfg: dict[str, Any],
+    *,
+    project: str,
+    role: str,
+    parent: str,
+    task: str,
+    task_id: str,
+    profile: str | None = None,
+    provider: str | None = None,
+    allow_override: bool = False,
+    name: str | None = None,
+    enqueue_on_limit: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    policy = _load_json(POLICY_FILE, {})
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(project)
+    if not proj:
+        return 1, {"ok": False, "error": f"Unknown project: {project}"}
+
+    if _is_completed(project, task_id):
+        return 1, {"ok": False, "error": f"task_already_completed: {project}:{task_id}"}
+
+    proj_path = Path(proj["path"]).resolve()
+    _verify_mcp_security(cfg, proj_path)
+
+    live_terms = _hc_live_terminals()
+
+    # Prevent duplicate active worker for the same (project, task_id)
+    for t in live_terms:
+        labels = t.get("labels") or {}
+        if labels.get("herdr.orch.project") == project and labels.get("herdr.orch.task_id") == task_id:
+            return 1, {"ok": False, "error": f"duplicate_worker_for_task: {t.get('address')}"}
+
+    parent_rec = next((t for t in live_terms if t.get("address") == parent), None)
+    if parent_rec is None:
+        return 1, {"ok": False, "error": f"Parent terminal {parent} is not live."}
+    parent_status = _terminal_status(parent_rec)
+    if parent_status == "blocked":
+        return 1, {"ok": False, "error": f"Parent terminal {parent} is blocked awaiting approval."}
+    if parent_status is None:
+        return 1, {"ok": False, "error": f"Parent terminal {parent} is not an active AI agent."}
+
+    pname, _ = _resolve_profile(cfg, profile)
+    allowed, reason, snap = _check_budget(
+        cfg,
+        live_terms,
+        project_path=proj_path,
+        is_worker=True,
+        profile_name=pname,
+        allow_project_worker_override=allow_override,
+    )
+    if not allowed:
+        if reason and reason.startswith("profile_disallows_worker"):
+            _log_event(cfg, "worker_rejected_by_profile", project=project, profile=pname, task_id=task_id)
+            return 3, {"ok": False, "queued": False, "error": reason, "budget": snap}
+        if enqueue_on_limit:
+            entry = _enqueue_task(
+                cfg,
+                project=project,
+                role=role,
+                parent=parent,
+                task_id=task_id,
+                task=task,
+                profile=pname,
+                allow_override=allow_override,
+                reason=reason or "budget_exceeded",
+            )
+            return 2, {"ok": False, "queued": True, "reason": reason, "queue_id": entry["queue_id"], "budget": snap}
+        return 2, {"ok": False, "queued": False, "reason": reason, "budget": snap}
+
+    try:
+        backend_role, sem_role, role_snippet = _resolve_worker_backend(role, project, provider_override=provider)
+    except ValueError as exc:
+        return 1, {"ok": False, "error": str(exc)}
+
+    tmpl_name = "reviewer-task.md" if backend_role == "codex-reviewer" else "worker-task.md"
+    tmpl = (TEMPLATES_DIR / tmpl_name).read_text(encoding="utf-8")
+    prompt = (
+        tmpl.replace("{{task_id}}", task_id)
+        .replace("{{project_name}}", proj["name"])
+        .replace("{{project_path}}", str(proj_path))
+        .replace("{{task}}", task)
+    )
+    if role_snippet:
+        prompt = f"{role_snippet}\n\n{prompt}"
+
+    worker_name = name or f"{sem_role[:14]}-{task_id[-14:]}"
+    worker_name = re.sub(r"[^a-z0-9._-]+", "-", worker_name.lower()).strip("-")[:32]
+    if not SAFE_NAME_RE.match(worker_name):
+        worker_name = f"w-{int(time.time())}"
+
+    mcp_dir = str(_effective_mcp_dir(cfg))
+    python_bin = _effective_python(cfg)
+    audit_log = _effective_audit_log(cfg)
+    mcp_auto = bool((cfg.get("mcp") or {}).get("auto_reporting", False))
+    approval_mode = "approve" if mcp_auto else "prompt"
+
+    common_labels = [
+        "--label", "herdr.orch.managed=1",
+        "--label", f"herdr.orch.role={sem_role}",
+        "--label", f"herdr.orch.project={project}",
+        "--label", f"herdr.orch.task_id={task_id}",
+        "--label", f"herdr.orch.profile={pname}",
+    ]
+
+    if backend_role in ("codex-worker", "codex-reviewer"):
+        cmd = [
+            "hc", "run", "--json", "--bg",
+            "--name", worker_name,
+            "--parent", parent,
+            "--cwd", str(proj_path),
+            *common_labels,
+            "--",
+            "codex", "--no-daemon", "-a", "on-request",
+            "-c", f'mcp_servers.herdr-parent-report.command="{python_bin}"',
+            "-c", 'mcp_servers.herdr-parent-report.args=["-m","herdr_parent_report_mcp"]',
+            "-c", f'mcp_servers.herdr-parent-report.cwd="{mcp_dir}"',
+            "-c", 'mcp_servers.herdr-parent-report.enabled_tools=["report_to_parent"]',
+            "-c", f'mcp_servers.herdr-parent-report.tools.report_to_parent.approval_mode="{approval_mode}"',
+            "-c", f'mcp_servers.herdr-parent-report.env.HERDR_MCP_AUDIT_LOG="{audit_log}"',
+            prompt,
+        ]
+    elif backend_role == "agy-worker":
+        plugin_cfg = proj_path / ".agents" / "plugins" / "herdr-parent-report" / "mcp_config.json"
+        if not plugin_cfg.exists():
+            return 1, {
+                "ok": False,
+                "error": f"Workspace plugin pointer missing at {plugin_cfg}. Project files are not modified automatically.",
+            }
+        rule = policy["mcp"]["antigravity_plugin_tool_rule"]
+        agy_args = ["agy", "--no-server"]
+        if mcp_auto:
+            settings_json = json.dumps({"permissions": {"allow": [rule]}})
+            agy_args.extend(["--settings", settings_json])
+        agy_args.extend(["-i", prompt])
+        cmd = [
+            "hc", "run", "--json", "--bg",
+            "--name", worker_name,
+            "--parent", parent,
+            "--cwd", str(proj_path),
+            *common_labels,
+            "--",
+            *agy_args,
+        ]
+    else:
+        return 1, {"ok": False, "error": f"Unsupported role: {role}"}
+
+    proc = _run_cmd(cmd, timeout_s=25.0)
+    if proc.returncode != 0:
+        return 1, {"ok": False, "error": proc.stderr.strip() or proc.stdout.strip()}
+
+    launched = json.loads(proc.stdout)
+    _log_event(
+        cfg,
+        "worker_started",
+        project=project,
+        role=role,
+        profile=pname,
+        worker=launched.get("address"),
+        parent=parent,
+        task_id=task_id,
+    )
+    return 0, {"ok": True, "queued": False, "worker": launched, "task_id": task_id, "profile": pname, "budget": snap}
+
+
+def _dispatch_queue_internal(cfg: dict[str, Any]) -> dict[str, Any]:
+    qdata = _load_json(QUEUE_FILE, {"queue": []})
+    now_ms = int(time.time() * 1000)
+    remaining: list[dict[str, Any]] = []
+    dispatched: list[dict[str, Any]] = []
+    pruned: list[dict[str, Any]] = []
+
+    for entry in qdata.get("queue", []):
+        qid = entry.get("queue_id")
+        expires_ms = entry.get("expires_ms")
+        if expires_ms and now_ms > expires_ms:
+            pruned.append({"queue_id": qid, "reason": "expired"})
+            _log_event(cfg, "queue_pruned", queue_id=qid, reason="expired")
+            continue
+        if _is_completed(entry["project"], entry["task_id"]):
+            pruned.append({"queue_id": qid, "reason": "already_completed"})
+            _log_event(cfg, "queue_pruned", queue_id=qid, reason="already_completed")
+            continue
+        rc, res = _spawn_worker_internal(
+            cfg,
+            project=entry["project"],
+            role=entry["role"],
+            parent=entry["parent"],
+            task=entry["task"],
+            task_id=entry["task_id"],
+            profile=entry.get("profile"),
+            allow_override=bool(entry.get("allow_override", False)),
+            enqueue_on_limit=False,
+        )
+        if rc == 0:
+            dispatched.append({"queue_id": qid, "worker": res.get("worker", {}).get("address"), "task_id": entry["task_id"]})
+        elif rc == 2:
+            # Still over budget; keep in queue
+            remaining.append(entry)
+        else:
+            pruned.append({"queue_id": qid, "reason": res.get("error", "invalid")})
+
+    _save_json(QUEUE_FILE, {"queue": remaining})
+    return {"ok": True, "dispatched": dispatched, "pruned": pruned, "remaining": len(remaining)}
+
+
+def cmd_project_register(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    try:
+        target = lib_storage.validate_safe_path(args.path, must_exist=True)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    if not target.is_dir():
+        print(json.dumps({"ok": False, "error": f"Directory not found: {target}"}))
+        return 1
+    git_proc = _run_cmd(["git", "-C", str(target), "rev-parse", "--show-toplevel"])
+    git_root = git_proc.stdout.strip() if git_proc.returncode == 0 else None
+    raw_name = args.name or target.name
+    name = re.sub(r"[^a-z0-9._-]+", "-", raw_name.lower()).strip("-") or "project"
+    profile = args.profile or cfg.get("default_profile", "balanced")
+    _resolve_profile(cfg, profile)
+
+    # Auto-initialize persistent memory & metadata-only discovery (Phase 3.2 & 3.3)
+    mem_idx = lib_memory.ensure_project_memory(name, target, profile=profile, run_discovery=True)
+    disc = mem_idx.get("discovery") or {}
+
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    existing = pdata["projects"].get(name, {})
+    pdata["projects"][name] = {
+        "project_id": mem_idx["project_id"],
+        "name": name,
+        "path": str(target),
+        "git_root": git_root,
+        "space_name": existing.get("space_name") or name,
+        "profile": args.profile or existing.get("profile") or profile,
+        "pinned": bool(existing.get("pinned", False)),
+        "stack": (disc.get("frameworks") or disc.get("languages") or [disc.get("project_type", "unknown")])[:3],
+        "registered_ms": existing.get("registered_ms") or int(time.time() * 1000),
+    }
+    _save_json(PROJECTS_FILE, pdata)
+    _log_event(cfg, "project_registered", project=name, has_git=bool(git_root), profile=pdata["projects"][name]["profile"])
+    print(json.dumps({"ok": True, "project": pdata["projects"][name], "discovery": disc}, indent=2))
+    return 0
+
+
+def cmd_project_pin(args: argparse.Namespace) -> int:
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(args.project)
+    if not proj:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    proj["pinned"] = not bool(args.unpin)
+    _save_json(PROJECTS_FILE, pdata)
+    print(json.dumps({"ok": True, "project": args.project, "pinned": proj["pinned"]}))
+    return 0
+
+
+def cmd_project_discover(args: argparse.Namespace) -> int:
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(args.project)
+    if not proj:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    res = lib_memory.memory_refresh(args.project, Path(proj["path"]))
+    disc = res.get("discovery") or {}
+    proj["stack"] = (disc.get("frameworks") or disc.get("languages") or [disc.get("project_type", "unknown")])[:3]
+    _save_json(PROJECTS_FILE, pdata)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_project_continue(args: argparse.Namespace) -> int:
+    """Builds a concise continuation brief from Project Memory + live Git and sends safely to Leader."""
+    cfg = _load_json(CONFIG_FILE, {})
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(args.project)
+    if not proj:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    proj_path = Path(proj["path"]).resolve()
+    mem = lib_memory.memory_show(args.project, proj_path)
+    stale = mem["status"].get("stale", False)
+    stale_note = f" (Lưu ý: memory có thể cũ do {', '.join(mem['status'].get('stale_reasons', []))})" if stale else ""
+
+    live_terms = _hc_live_terminals()
+    leader = _find_project_leader(live_terms, args.project, proj_path)
+    if not leader:
+        print(json.dumps({"ok": False, "error": f"No active Leader in {args.project}. Start Leader first."}))
+        return 1
+    if _terminal_status(leader) == "blocked":
+        print(json.dumps({"ok": False, "error": f"Leader {leader.get('address')} is blocked awaiting approval."}))
+        return 2
+
+    last_summary = " ".join(mem.get("last_session", "").splitlines()[:8])[:600]
+    progress_summary = " ".join(mem.get("progress", "").splitlines()[:8])[:500]
+    decisions_summary = " ".join(mem.get("decisions", "").splitlines()[:5])[:300]
+    pending_tasks = [t for t in lib_tasks.list_tasks(project_id=args.project) if t.get("status") not in ("completed", "cancelled")]
+    pending_brief = "; ".join(f"{t['task_id']}:{t['title']}({t['status']})" for t in pending_tasks[:5]) or "none"
+    orch_exe = str(Path(__file__).resolve())
+    eff_git = lib_memory.get_project_git_policy(args.project, proj_path, cfg.get("git_policy"))
+    auto_commit_note = (
+        f"Sau khi test pass và kiểm tra git diff, nếu có thay đổi code mới thuộc nhiệm vụ thì tự commit local (KHÔNG push) bằng: "
+        f"{orch_exe} git commit {args.project} --test-status passed --message \"<conventional commit>\" --files <file1,file2>."
+        if eff_git.get("auto_commit", True)
+        else "Chính sách dự án đang tắt auto_commit: không tự git commit."
+    )
+    prompt = (
+        f"Tiếp tục công việc hôm qua cho project {args.project}{stale_note}.\n"
+        f"- Phiên trước: {last_summary}\n"
+        f"- Tiến độ: {progress_summary}\n"
+        f"- Quyết định: {decisions_summary}\n"
+        f"- Task đang mở: {pending_brief}\n"
+        f"Hãy đối chiếu git status và file thực tế trong {proj_path} trước, không làm lại phần đã hoàn thành, "
+        f"không tự git push/merge/deploy, rồi tiếp tục phần còn thiếu. {auto_commit_note} "
+        f"Cập nhật memory bằng: {orch_exe} memory update {args.project} --last-session \"...\" --progress \"...\""
+    )
+    send_p = _run_cmd(["hc", "send", "--json", leader["address"], prompt])
+    if send_p.returncode != 0:
+        print(json.dumps({"ok": False, "error": send_p.stderr.strip() or f"hc send failed ({send_p.returncode})"}))
+        return 1
+    _log_event(cfg, "session_continued", project=args.project, leader=leader["address"], stale=stale)
+    print(json.dumps({"ok": True, "leader": leader["address"], "stale": stale}))
+    return 0
+
+
+def _parse_bool(val: str) -> bool:
+    low = val.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"Expected boolean (true/false), got: {val!r}")
+
+
+def cmd_project_set_git_policy(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(args.project)
+    if not proj:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    ppath = Path(proj["path"]).resolve()
+    updates = {
+        "auto_commit": args.auto_commit,
+        "auto_push": args.auto_push,
+        "auto_merge": args.auto_merge,
+        "auto_deploy": args.auto_deploy,
+        "commit_convention": args.convention,
+        "review_before_commit": args.review_before_commit,
+        "test_before_commit": args.test_before_commit,
+    }
+    lib_memory.set_project_git_policy(args.project, ppath, updates)
+    eff = lib_memory.get_project_git_policy(args.project, ppath, cfg.get("git_policy"))
+    _log_event(cfg, "project_git_policy_updated", project=args.project, auto_commit=eff["auto_commit"], auto_push=eff["auto_push"])
+    print(json.dumps({"ok": True, "project": args.project, "git_policy": eff}, indent=2))
+    return 0
+
+
+def cmd_project_set_profile(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    pname, _ = _resolve_profile(cfg, args.profile)
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(args.project)
+    if not proj:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    proj["profile"] = pname
+    _save_json(PROJECTS_FILE, pdata)
+    _log_event(cfg, "project_profile_changed", project=args.project, profile=pname)
+    print(json.dumps({"ok": True, "project": args.project, "profile": pname}, indent=2))
+    return 0
+
+
+def cmd_project_remove(args: argparse.Namespace) -> int:
+    """Removes a project from the registry ONLY. Never deletes source code files."""
+    cfg = _load_json(CONFIG_FILE, {})
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    if args.project not in pdata["projects"]:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    removed = pdata["projects"].pop(args.project)
+    _save_json(PROJECTS_FILE, pdata)
+    _log_event(cfg, "project_removed_from_registry", project=args.project)
+    print(json.dumps({"ok": True, "removed": removed["name"], "files_untouched": True}, indent=2))
+    return 0
+
+
+def cmd_project_list(_args: argparse.Namespace) -> int:
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    print(json.dumps({"ok": True, "projects": list(pdata["projects"].values())}, indent=2))
+    return 0
+
+
+def cmd_leader_start(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(args.project)
+    if not proj:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    proj_path = Path(proj["path"]).resolve()
+    live_terms = _hc_live_terminals()
+
+    existing_leader = _find_project_leader(live_terms, args.project, proj_path)
+    if existing_leader is not None:
+        leader_addr = existing_leader.get("address")
+        focused_ok = False
+        if leader_addr and not getattr(args, "no_focus", False):
+            fproc = _run_cmd(["herdr-app", "do", "agent.focus", json.dumps({"terminal": leader_addr})])
+            focused_ok = fproc.returncode == 0
+        _log_event(cfg, "leader_reused", project=args.project, terminal=leader_addr, focused=focused_ok)
+        print(json.dumps({"ok": True, "reused": True, "focused": focused_ok, "reason": "active_leader_already_exists", "leader": leader_addr, "project": args.project, "worktree": str(proj_path), "state": _classify_agent_state(existing_leader)}, indent=2))
+        return 0
+
+    allowed, reason, snap = _check_budget(cfg, live_terms, project_path=proj_path, is_worker=False)
+    if not allowed:
+        print(json.dumps({"ok": False, "reason": reason, "budget": snap}, indent=2))
+        return 2
+
+    should_focus = not bool(getattr(args, "no_focus", False))
+    space_id = _find_existing_space_for_folder(proj_path, proj["space_name"])
+    if space_id:
+        spec = {"space": space_id, "folder": str(proj_path), "argv": ["agy", "--no-server"], "focus": should_focus}
+        proc = _run_cmd(["herdr-app", "do", "tab.new", json.dumps(spec)])
+    else:
+        spec = {"name": proj["space_name"], "folder": str(proj_path), "argv": ["agy", "--no-server"], "focus": should_focus}
+        proc = _run_cmd(["herdr-app", "do", "space.new", json.dumps(spec)])
+
+    if proc.returncode != 0:
+        print(json.dumps({"ok": False, "error": proc.stderr.strip() or proc.stdout.strip()}))
+        return 1
+
+    created = json.loads(proc.stdout)
+    term_id = created.get("terminal")
+    if term_id:
+        _run_cmd(["hc", "label", term_id, "herdr.orch.managed=1", "herdr.orch.role=leader", f"herdr.orch.project={args.project}", f"herdr.orch.worktree={proj_path}"])
+        if should_focus:
+            _run_cmd(["herdr-app", "do", "agent.focus", json.dumps({"terminal": term_id})])
+    _log_event(cfg, "leader_started", project=args.project, terminal=term_id, reused_space=bool(space_id))
+    print(json.dumps({"ok": True, "reused": False, "reused_space": bool(space_id), "space_id": space_id or created.get("space"), "focused": should_focus, "leader": term_id, "project": args.project, "worktree": str(proj_path), "herdr": created}, indent=2))
+    return 0
+
+
+def cmd_worker_start(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj_profile = (pdata["projects"].get(args.project) or {}).get("profile")
+    task_id = args.task_id or f"task-{int(time.time())}"
+    rc, res = _spawn_worker_internal(
+        cfg,
+        project=args.project,
+        role=args.role,
+        parent=args.parent,
+        task=args.task,
+        task_id=task_id,
+        profile=args.profile or proj_profile,
+        provider=getattr(args, "provider", None),
+        allow_override=bool(args.allow_project_worker_override),
+        name=args.name,
+        enqueue_on_limit=True,
+    )
+    print(json.dumps(res, indent=2))
+    return rc
+
+
+def cmd_worker_release(args: argparse.Namespace) -> int:
+    """Safely releases an orchestrator-managed temporary worker after leader acceptance."""
+    cfg = _load_json(CONFIG_FILE, {})
+    if not args.accepted:
+        print(json.dumps({"ok": False, "error": "Pass --accepted to confirm Leader received and accepted the worker result."}))
+        return 1
+    proc = _run_cmd(["hc", "get", args.terminal, "--json"])
+    if proc.returncode != 0:
+        print(json.dumps({"ok": False, "error": f"Terminal {args.terminal} not found"}))
+        return 1
+    rec = json.loads(proc.stdout)
+    labels = rec.get("labels") or {}
+    if labels.get("herdr.orch.managed") != "1":
+        print(json.dumps({"ok": False, "error": f"Refusing to release {args.terminal}: not an orchestrator-managed temporary worker."}))
+        return 2
+    if rec.get("parent") is None or labels.get("herdr.orch.role") == "leader":
+        print(json.dumps({"ok": False, "error": f"Refusing to auto-release Leader {args.terminal}."}))
+        return 2
+    st = _terminal_status(rec)
+    if st == "blocked":
+        print(json.dumps({"ok": False, "error": f"Refusing to release {args.terminal}: agent is blocked awaiting approval."}))
+        return 2
+    if st == "working":
+        print(json.dumps({"ok": False, "error": f"Refusing to release {args.terminal}: agent is still reasoning (working)."}))
+        return 2
+    unexpected = _unexpected_child_processes(rec.get("pid"))
+    if unexpected:
+        print(json.dumps({"ok": False, "error": f"Refusing to release {args.terminal}: active background processes detected: {unexpected}"}))
+        return 2
+
+    proj = labels.get("herdr.orch.project")
+    task_id = labels.get("herdr.orch.task_id")
+    if proj and task_id:
+        _mark_completed(proj, task_id, args.terminal)
+
+    # Kill without `hc rm` to preserve terminal history
+    k = _run_cmd(["hc", "kill", args.terminal])
+    if k.returncode != 0:
+        print(json.dumps({"ok": False, "error": k.stderr.strip()}))
+        return 1
+    _log_event(cfg, "worker_released", terminal=args.terminal, project=proj, task_id=task_id)
+
+    dispatch_res = _dispatch_queue_internal(cfg) if not args.no_dispatch else {"dispatched": [], "pruned": [], "remaining": 0}
+    print(json.dumps({"ok": True, "released": args.terminal, "history_preserved": True, "queue_dispatch": dispatch_res}, indent=2))
+    return 0
+
+
+def cmd_sync(_args: argparse.Namespace) -> int:
+    """Reconciles manually closed / crashed workers without marking them accepted, then dispatches valid queue items."""
+    cfg = _load_json(CONFIG_FILE, {})
+    proc = _run_cmd(["hc", "ls", "--all", "--json"])
+    unaccepted_exits: list[dict[str, Any]] = []
+    if proc.returncode == 0:
+        try:
+            for item in json.loads(proc.stdout).get("terminals", []):
+                if item.get("state") != "finished":
+                    continue
+                addr = item.get("address")
+                if not addr:
+                    continue
+                detail = _run_cmd(["hc", "get", addr, "--json"])
+                if detail.returncode != 0:
+                    continue
+                rec = json.loads(detail.stdout)
+                labels = rec.get("labels") or {}
+                if labels.get("herdr.orch.managed") == "1" and labels.get("herdr.orch.role") != "leader":
+                    proj = labels.get("herdr.orch.project")
+                    tid = labels.get("herdr.orch.task_id")
+                    if proj and tid and not _is_completed(proj, tid):
+                        unaccepted_exits.append(
+                            {
+                                "terminal": addr,
+                                "project": proj,
+                                "task_id": tid,
+                                "reason": rec.get("reason") or "exited_unaccepted",
+                            }
+                        )
+        except Exception:
+            pass
+    if unaccepted_exits:
+        _log_event(cfg, "sync_unaccepted_exits", count=len(unaccepted_exits))
+    dispatch = _dispatch_queue_internal(cfg)
+    print(json.dumps({"ok": True, "unaccepted_exits": unaccepted_exits, "queue_dispatch": dispatch}, indent=2))
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    qdata = _load_json(QUEUE_FILE, {"queue": []})
+    live_terms = _hc_live_terminals()
+    live_agents = [t for t in live_terms if _is_active_agent(t)]
+    mem = _read_memory_info()
+    cpu_pct = _read_cpu_usage_percent()
+    mcp_ok = _mcp_verified_children(cfg)
+    active_cwds = {Path(_terminal_cwd(t)).resolve() for t in live_agents if _terminal_cwd(t)}
+    guard = cfg.get("memory_guard", {})
+    mem_pressure = (
+        mem["mem_available_mb"] < guard.get("min_available_ram_mb", 2048)
+        or mem["swap_used_percent"] > guard.get("max_swap_used_percent", 90)
+        or mem["psi_some_avg10"] > guard.get("max_psi_some_avg10", 25.0)
+    )
+    counts = {"reasoning": 0, "waiting": 0, "idle": 0, "completed_alive": 0, "unknown": 0}
+    agent_rows = []
+    for t in live_agents:
+        cls = _classify_agent_state(t)
+        counts[cls] = counts.get(cls, 0) + 1
+        addr = t.get("address")
+        labels = t.get("labels") or {}
+        ptree = _measure_process_tree(t.get("pid"))
+        agent_rows.append(
+            {
+                "address": addr,
+                "name": t.get("name"),
+                "parent": t.get("parent"),
+                "raw_status": _terminal_status(t),
+                "classification": cls,
+                "managed": labels.get("herdr.orch.managed") == "1",
+                "role": labels.get("herdr.orch.role"),
+                "project": labels.get("herdr.orch.project"),
+                "task_id": labels.get("herdr.orch.task_id"),
+                "mcp_verified": addr in mcp_ok,
+                "cwd": _terminal_cwd(t),
+                "rss_mb": ptree["rss_mb"],
+                "pss_mb": ptree["pss_mb"],
+                "cpu_percent": ptree["cpu_percent"],
+                "process_count": ptree["process_count"],
+            }
+        )
+    enriched_projects = []
+    for p in pdata["projects"].values():
+        pp = Path(p["path"])
+        item = dict(p)
+        if pp.is_dir():
+            item["git_policy"] = lib_memory.get_project_git_policy(p["name"], pp, cfg.get("git_policy"))
+            pid = lib_memory.stable_project_id(pp)
+            idx, _ = lib_storage.safe_load_json(lib_memory.project_memory_dir(pid) / "memory-index.json", {})
+            item["last_commit"] = idx.get("last_commit")
+        enriched_projects.append(item)
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "default_profile": cfg.get("default_profile", "balanced"),
+                "git_policy": cfg.get("git_policy", lib_git.DEFAULT_GIT_POLICY),
+                "limits": cfg.get("limits", {}),
+                "memory_guard": guard,
+                "memory": {**mem, "mem_used_mb": round(mem["mem_total_mb"] - mem["mem_available_mb"], 1), "pressure": mem_pressure},
+                "cpu_percent": cpu_pct,
+                "live_agents_count": len(live_agents),
+                "active_projects_count": len(active_cwds),
+                "state_breakdown": counts,
+                "projects": enriched_projects,
+                "registered_projects": list(pdata["projects"].keys()),
+                "queued_tasks": len(qdata["queue"]),
+                "queue": qdata["queue"],
+                "tasks": lib_tasks.list_tasks()[:40],
+                "roles_count": len(lib_roles.list_roles()),
+                "agents": agent_rows,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    qdata = _load_json(QUEUE_FILE, {"queue": []})
+    if args.action == "list":
+        print(json.dumps({"ok": True, "queue": qdata["queue"]}, indent=2))
+        return 0
+    if args.action == "cancel":
+        if not args.queue_id:
+            print(json.dumps({"ok": False, "error": "Missing --id <queue_id>"}))
+            return 1
+        before = len(qdata["queue"])
+        qdata["queue"] = [q for q in qdata["queue"] if q.get("queue_id") != args.queue_id]
+        _save_json(QUEUE_FILE, qdata)
+        removed = before - len(qdata["queue"])
+        _log_event(cfg, "queue_cancelled", queue_id=args.queue_id, removed=removed)
+        print(json.dumps({"ok": removed > 0, "cancelled": args.queue_id, "removed": removed}))
+        return 0 if removed > 0 else 1
+    if args.action == "dispatch":
+        print(json.dumps(_dispatch_queue_internal(cfg), indent=2))
+        return 0
+    if args.action == "clear":
+        count = len(qdata["queue"])
+        _save_json(QUEUE_FILE, {"queue": []})
+        print(json.dumps({"ok": True, "cleared": count}))
+        return 0
+    return 1
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    proc = _run_cmd(["hc", "get", args.terminal, "--json"])
+    if proc.returncode != 0:
+        print(json.dumps({"ok": False, "error": f"Terminal {args.terminal} not found"}))
+        return 1
+    rec = json.loads(proc.stdout)
+    if _terminal_status(rec) == "blocked":
+        print(json.dumps({"ok": False, "error": f"Refusing to stop {args.terminal}: agent is blocked awaiting user input."}))
+        return 2
+    if rec.get("parent") is None and not args.allow_leader:
+        print(json.dumps({"ok": False, "error": f"Refusing to stop root/leader {args.terminal} without --allow-leader."}))
+        return 2
+    k = _run_cmd(["hc", "kill", args.terminal])
+    if k.returncode != 0:
+        print(json.dumps({"ok": False, "error": k.stderr.strip()}))
+        return 1
+    _log_event(cfg, "worker_stopped", terminal=args.terminal)
+    print(json.dumps({"ok": True, "stopped": args.terminal, "history_preserved": True}))
+    return 0
+
+
+def cmd_role(args: argparse.Namespace) -> int:
+    try:
+        if args.action == "list":
+            print(json.dumps({"ok": True, "roles": lib_roles.list_roles(project=args.project)}, indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "inspect":
+            r = lib_roles.inspect_role(args.role_id, project=args.project)
+            print(json.dumps({"ok": bool(r), "role": r}, indent=2, ensure_ascii=False))
+            return 0 if r else 1
+        if args.action == "enable":
+            print(json.dumps({"ok": True, "role": lib_roles.set_role_enabled(args.role_id, True, project=args.project)}, indent=2))
+            return 0
+        if args.action == "disable":
+            print(json.dumps({"ok": True, "role": lib_roles.set_role_enabled(args.role_id, False, project=args.project)}, indent=2))
+            return 0
+        if args.action == "set-provider":
+            print(json.dumps({"ok": True, "role": lib_roles.set_role_provider(args.role_id, args.provider, project=args.project)}, indent=2))
+            return 0
+        if args.action == "validate":
+            ok, errs = lib_roles.validate_registry()
+            print(json.dumps({"ok": ok, "errors": errs}, indent=2))
+            return 0 if ok else 1
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    return 1
+
+
+def cmd_memory(args: argparse.Namespace) -> int:
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(args.project)
+    if not proj:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    ppath = Path(proj["path"])
+    if args.action == "status":
+        print(json.dumps({"ok": True, **lib_memory.memory_status(args.project, ppath)}, indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "show":
+        print(json.dumps(lib_memory.memory_show(args.project, ppath), indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "refresh":
+        print(json.dumps(lib_memory.memory_refresh(args.project, ppath), indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "compact":
+        print(json.dumps(lib_memory.memory_compact(args.project, ppath), indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "export":
+        print(json.dumps(lib_memory.memory_export(args.project, ppath), indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "reset":
+        res = lib_memory.memory_reset(args.project, ppath, confirm=bool(args.confirm))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.action == "update":
+        res = lib_memory.memory_update(
+            args.project,
+            ppath,
+            last_session=args.last_session,
+            progress=args.progress,
+            decision=args.decision,
+            next_step=args.next_step,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    return 1
+
+
+def cmd_git(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(args.project)
+    if not proj:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    ppath = Path(proj["path"]).resolve()
+    pid = lib_memory.stable_project_id(ppath)
+    baseline_path = lib_memory.project_memory_dir(pid) / "git-baseline.json"
+
+    if args.action == "status":
+        print(json.dumps({"ok": True, **lib_git.git_inspect(ppath)}, indent=2))
+        return 0
+    if args.action == "diff":
+        print(json.dumps({"ok": True, "diff": lib_git.get_diff_excerpt(ppath)}, indent=2))
+        return 0
+    if args.action == "worktrees":
+        print(json.dumps({"ok": True, "worktrees": lib_git.list_worktrees(ppath)}, indent=2))
+        return 0
+    if args.action == "snapshot":
+        snap = lib_git.capture_git_baseline(ppath)
+        lib_storage.atomic_write_json(baseline_path, snap)
+        print(json.dumps({"ok": True, "baseline": snap}, indent=2))
+        return 0
+    if args.action == "commit":
+        baseline, _ = lib_storage.safe_load_json(baseline_path, {})
+        eff_policy = lib_memory.get_project_git_policy(args.project, ppath, cfg.get("git_policy"))
+        files = [f.strip() for f in (args.files or "").split(",") if f.strip()]
+        task_type = args.task_type
+        if not task_type and args.task_id:
+            tmatch = next((t for t in lib_tasks.list_tasks(project_id=args.project) if t.get("task_id") == args.task_id), None)
+            if tmatch:
+                task_type = tmatch.get("task_type")
+        res = lib_git.safe_auto_commit(
+            ppath,
+            message=args.message or "",
+            files=files,
+            baseline=baseline if baseline.get("is_git") else None,
+            task_type=task_type,
+            test_status=args.test_status or "not_run",
+            review_completed=not bool(args.no_review_done),
+            policy=eff_policy,
+            caller_role=args.caller_role or "leader",
+        )
+        if res.get("ok"):
+            lib_memory.memory_update(args.project, ppath, last_commit=res)
+            _log_event(
+                cfg,
+                "local_commit_created",
+                project=args.project,
+                task_id=args.task_id,
+                commit_hash=res["commit_hash"],
+                commit_message=res["commit_message"],
+                branch=res["branch"],
+                files_count=len(res["files_changed"]),
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        _log_event(cfg, "local_commit_blocked", project=args.project, task_id=args.task_id, reason=res.get("error_code"))
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 1
+    return 1
+
+
+def _ensure_and_dispatch_to_leader(
+    cfg: dict[str, Any],
+    project: str,
+    task_rec: dict[str, Any],
+    *,
+    profile: str,
+    want_review: bool,
+    want_test: bool,
+) -> dict[str, Any]:
+    """Reuses or starts the project Leader, verifies safety, and sends the structured task prompt via hc send."""
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(project)
+    if not proj:
+        return {"dispatched": False, "error": f"Unknown project: {project}"}
+    proj_path = Path(proj["path"]).resolve()
+
+    def _find_leader() -> dict[str, Any] | None:
+        return _find_project_leader(_hc_live_terminals(), project, proj_path)
+
+    leader = _find_leader()
+    started_new = False
+    if leader is None:
+        # Start a new Leader for this project respecting resource limits
+        start_proc = _run_cmd([sys.executable, str(Path(__file__).resolve()), "leader", "start", project], timeout_s=25.0)
+        if start_proc.returncode != 0:
+            return {"dispatched": False, "error": start_proc.stdout.strip() or start_proc.stderr.strip()}
+        started_new = True
+        # Wait briefly for agy --no-server to initialize and report status
+        deadline = time.time() + 18.0
+        while time.time() < deadline:
+            leader = _find_leader()
+            if leader and _terminal_status(leader) in ("idle", "done", "working"):
+                break
+            time.sleep(1.0)
+
+    if leader is None:
+        return {"dispatched": False, "error": f"Leader for {project} did not become ready in time."}
+    st = _terminal_status(leader)
+    if st == "blocked":
+        return {"dispatched": False, "error": f"Leader {leader.get('address')} is blocked awaiting user approval."}
+    if st is None:
+        return {"dispatched": False, "error": f"Terminal {leader.get('address')} is not an active AI agent."}
+
+    leader_addr = leader["address"]
+    orch_exe = str(Path(__file__).resolve())
+    # Capture pre-task Git baseline (HEAD, staged, unstaged, untracked) before Leader/Worker edits
+    pid = lib_memory.stable_project_id(proj_path)
+    baseline = lib_git.capture_git_baseline(proj_path)
+    lib_storage.atomic_write_json(lib_memory.project_memory_dir(pid) / "git-baseline.json", baseline)
+    eff_git = lib_memory.get_project_git_policy(project, proj_path, cfg.get("git_policy"))
+
+    commit_step = (
+        f"4. Auto Local Commit (chỉ Leader, KHÔNG push, KHÔNG git add .): khi test PASS, git diff sạch, không chứa secret và không phải task chỉ giải thích/review, chạy:\n"
+        f"   {orch_exe} git commit {project} --task-id {task_rec['task_id']} --test-status passed --message \"<feat|fix|refactor|test|docs|perf|chore>(scope): short english summary\" --files <file1,file2>\n"
+        if eff_git.get("auto_commit", True)
+        else "4. Chính sách dự án đang tắt auto_commit: KHÔNG tự commit.\n"
+    )
+    prompt = (
+        f"[HERDR_TASK id={task_rec['task_id']} project={project} profile={profile} "
+        f"suggested_role={task_rec['assigned_role']} complexity={task_rec['complexity']} "
+        f"review={'yes' if want_review else 'no'} test={'yes' if want_test else 'no'} "
+        f"auto_commit={'on' if eff_git.get('auto_commit', True) else 'off'} auto_push=off]\n"
+        f"Yêu cầu: {task_rec['description']}\n\n"
+        f"Hướng dẫn điều phối Autonomous Leader (bạn là {leader_addr} tại {proj_path}):\n"
+        f"1. Đọc Project Memory nếu cần, phân tích yêu cầu, quyết định tự làm hay tạo Worker theo profile '{profile}' (mặc định Balanced, sửa lỗi tối đa 2 vòng).\n"
+        f"2. Nếu cần Worker, gọi:\n"
+        f"   {orch_exe} worker start {project} --role <backend-developer|frontend-developer|code-reviewer|tester|codex-worker|codex-reviewer> --parent {leader_addr} --task-id {task_rec['task_id']}-w1 --profile {profile} --task \"<mô tả ngắn gọn, phạm vi file rõ>\"\n"
+        f"   Worker KHÔNG được tự commit/push và sẽ tự báo cáo qua MCP (report_to_parent).\n"
+        f"3. Sau khi nhận báo cáo MCP, kiểm tra git diff và bằng chứng chạy test thực tế. Không chấp nhận hoàn thành giả.\n"
+        f"{commit_step}"
+        f"5. Nghiệm thu xong: giải phóng Worker bằng `{orch_exe} worker release <worker_addr> --accepted`, "
+        f"cập nhật task bằng `{orch_exe} task update --task-id {task_rec['task_id']} --status completed --test-status passed --summary \"<tóm tắt>\"`, "
+        f"cập nhật memory bằng `{orch_exe} memory update {project} --last-session \"<tóm tắt>\" --progress \"<tiến độ>\"`, "
+        f"và báo cáo cuối cùng bằng tiếng Việt gồm: commit hash, commit message, branch, files changed, test results và phần chưa hoàn thành (nếu có)."
+    )
+    send_p = _run_cmd(["hc", "send", "--json", leader_addr, prompt], timeout_s=20.0)
+    if send_p.returncode != 0:
+        return {"dispatched": False, "leader": leader_addr, "error": send_p.stderr.strip() or f"hc send failed ({send_p.returncode})"}
+
+    try:
+        lib_tasks.update_task(task_rec["task_id"], status="running")
+    except ValueError:
+        pass
+    _log_event(cfg, "task_dispatched", project=project, task_id=task_rec["task_id"], leader=leader_addr, started_new=started_new)
+    return {"dispatched": True, "leader": leader_addr, "started_new_leader": started_new}
+
+
+def cmd_task(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    try:
+        if args.action == "classify":
+            print(json.dumps({"ok": True, **lib_tasks.classify_task(args.text)}, indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "create":
+            deps = [d.strip() for d in (args.deps or "").split(",") if d.strip()]
+            scope = [s.strip() for s in (args.scope or "").split(",") if s.strip()]
+            rec = lib_tasks.create_task(
+                project_id=args.project,
+                title=args.title,
+                description=args.description or args.title,
+                task_id=args.task_id,
+                role=args.role,
+                provider=args.provider,
+                dependencies=deps,
+                allowed_scope=scope,
+                priority=args.priority or "normal",
+                max_retries=cfg.get("limits", {}).get("max_retry_rounds", 2),
+            )
+            _log_event(cfg, "task_created", project=args.project, task_id=rec["task_id"], role=rec["assigned_role"], complexity=rec["complexity"])
+            dispatch_info = None
+            if getattr(args, "dispatch", False):
+                pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+                prof = args.profile or (pdata["projects"].get(args.project) or {}).get("profile") or cfg.get("default_profile", "balanced")
+                dispatch_info = _ensure_and_dispatch_to_leader(
+                    cfg,
+                    args.project,
+                    rec,
+                    profile=prof,
+                    want_review=not bool(getattr(args, "no_review", False)),
+                    want_test=not bool(getattr(args, "no_test", False)),
+                )
+            print(json.dumps({"ok": True, "task": rec, "dispatch": dispatch_info}, indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "list":
+            print(json.dumps({"ok": True, "tasks": lib_tasks.list_tasks(project_id=args.project, status=args.status)}, indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "update":
+            rec = lib_tasks.update_task(
+                args.task_id,
+                status=args.status,
+                result_summary=args.summary,
+                test_status=args.test_status,
+                review_status=args.review_status,
+                assigned_worker=args.worker,
+                record_retry_reason=args.retry_reason,
+            )
+            _log_event(cfg, "task_updated", task_id=args.task_id, status=rec["status"])
+            print(json.dumps({"ok": True, "task": rec}, indent=2, ensure_ascii=False))
+            return 0
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    return 1
+
+
+def cmd_timeline(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    log_path = Path(cfg.get("orchestrator_log", str(LOGS_DIR / "orchestrator.jsonl")))
+    events: list[dict[str, Any]] = []
+    if log_path.exists():
+        for line in log_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-(args.limit * 2):]:
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if args.project and ev.get("project") != args.project:
+                continue
+            events.append(ev)
+    events = events[-args.limit:]
+    events.reverse()
+    print(json.dumps({"ok": True, "events": events}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_settings(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    if args.action == "show":
+        print(json.dumps({"ok": True, "settings": cfg}, indent=2))
+        return 0
+    if args.action == "set":
+        if args.default_profile:
+            _resolve_profile(cfg, args.default_profile)
+            cfg["default_profile"] = args.default_profile
+        if args.max_active_agents is not None:
+            if not (1 <= args.max_active_agents <= 8):
+                print(json.dumps({"ok": False, "error": "max_active_agents must be between 1 and 8"}))
+                return 1
+            cfg.setdefault("limits", {})["max_active_agents"] = args.max_active_agents
+        if args.max_active_projects is not None:
+            if not (1 <= args.max_active_projects <= 6):
+                print(json.dumps({"ok": False, "error": "max_active_projects must be between 1 and 6"}))
+                return 1
+            cfg.setdefault("limits", {})["max_active_projects"] = args.max_active_projects
+        if args.max_retry_rounds is not None:
+            if not (0 <= args.max_retry_rounds <= 5):
+                print(json.dumps({"ok": False, "error": "max_retry_rounds must be between 0 and 5"}))
+                return 1
+            cfg.setdefault("limits", {})["max_retry_rounds"] = args.max_retry_rounds
+        if args.min_available_ram_mb is not None:
+            if not (512 <= args.min_available_ram_mb <= 8192):
+                print(json.dumps({"ok": False, "error": "min_available_ram_mb must be between 512 and 8192"}))
+                return 1
+            cfg.setdefault("memory_guard", {})["min_available_ram_mb"] = args.min_available_ram_mb
+        _save_json(CONFIG_FILE, cfg)
+        _log_event(cfg, "settings_updated")
+        print(json.dumps({"ok": True, "settings": cfg}, indent=2))
+        return 0
+    return 1
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Privacy-safe diagnostic report (never prints credentials or raw personal paths)."""
+    cfg = _load_json(CONFIG_FILE, {})
+    checks: list[dict[str, str]] = []
+
+    def _add(name: str, status: str, detail: str) -> None:
+        checks.append({"check": name, "status": status, "detail": detail})
+
+    os_name = platform.system()
+    arch = platform.machine()
+    _add("OS & Architecture", "PASS" if os_name == "Linux" else "WARNING", f"{os_name} ({arch})")
+
+    py_ok = sys.version_info >= (3, 10)
+    _add("Python", "PASS" if py_ok else "FAIL", f"Python {platform.python_version()}")
+
+    git_bin = shutil.which("git")
+    _add("Git", "PASS" if git_bin else "FAIL", "available" if git_bin else "not found in PATH")
+
+    herdr_app = _resolve_bin("herdr-app")
+    herdr_app_ok = shutil.which("herdr-app") is not None or Path(herdr_app).is_file()
+    _add("Herdr Desktop", "PASS" if herdr_app_ok else "NOT_INSTALLED", "available" if herdr_app_ok else "herdr-app not found")
+
+    hc_bin = _resolve_bin("hc")
+    hc_ok = shutil.which("hc") is not None or Path(hc_bin).is_file()
+    _add("Herdr Core (hc)", "PASS" if hc_ok else "NOT_INSTALLED", "available" if hc_ok else "hc not found")
+
+    mcp_ok = (_effective_mcp_dir(cfg) / "herdr_parent_report_mcp" / "__init__.py").is_file()
+    _add("Parent Report MCP", "PASS" if mcp_ok else "FAIL", "installed" if mcp_ok else "module missing")
+
+    role_ok, role_errs = lib_roles.validate_registry()
+    _add("Role Registry", "PASS" if role_ok else "FAIL", "8 roles valid" if role_ok else f"{len(role_errs)} error(s)")
+
+    prof_ok = PROFILES_FILE.is_file()
+    _add("Execution Profiles", "PASS" if prof_ok else "FAIL", "loaded" if prof_ok else "missing")
+
+    layout_ok = (lib_paths.herdr_app_dir() / "layouts" / "agentdeck-liquid-glass.json").is_file()
+    mod_ok = (lib_paths.herdr_app_dir() / "mods" / "agentdeck-liquid-glass" / "main.js").is_file()
+    _add("Liquid Glass UI", "PASS" if (layout_ok and mod_ok) else "WARNING", "installed" if (layout_ok and mod_ok) else "not installed in Herdr home")
+
+    providers_found = [p for p in ("agy", "codex", "claude") if shutil.which(p)]
+    _add("AI CLI Providers", "PASS" if providers_found else "WARNING", ", ".join(providers_found) if providers_found else "none detected")
+
+    writable = True
+    for d in (CONFIG_DIR, DATA_DIR, STATE_DIR):
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            probe = d / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+        except OSError:
+            writable = False
+    _add("Runtime Directories", "PASS" if writable else "FAIL", "writable" if writable else "permission denied")
+
+    mem = _read_memory_info()
+    min_ram = (cfg.get("memory_guard") or {}).get("min_available_ram_mb", 2048)
+    mem_status = "PASS" if mem["mem_available_mb"] >= min_ram else "WARNING"
+    _add("Available RAM", mem_status, f"{round(mem['mem_available_mb'])} MiB free (PSI avg10={mem['psi_some_avg10']})")
+
+    has_fail = any(c["status"] == "FAIL" for c in checks)
+    if args.json:
+        print(json.dumps({"ok": not has_fail, "version": lib_paths.VERSION, "checks": checks}, indent=2))
+    else:
+        print(f"AgentDeck Doctor (v{lib_paths.VERSION})")
+        for c in checks:
+            print(f"[{c['status']:<13}] {c['check']}: {c['detail']}")
+    return 1 if has_fail else 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    if args.action == "check":
+        cfg = _load_json(CONFIG_FILE, {})
+        ok = bool(cfg.get("limits")) and _effective_mcp_dir(cfg).is_dir()
+        print(json.dumps({"ok": ok, "version": lib_paths.VERSION, "config": cfg}, indent=2))
+        return 0 if ok else 1
+    if args.action == "backup":
+        BACKUP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CONFIG_FILE, BACKUP_FILE)
+        print(json.dumps({"ok": True, "backup": str(BACKUP_FILE)}))
+        return 0
+    if args.action == "restore":
+        if not BACKUP_FILE.exists():
+            print(json.dumps({"ok": False, "error": f"No backup found at {BACKUP_FILE}"}))
+            return 1
+        shutil.copy2(BACKUP_FILE, CONFIG_FILE)
+        print(json.dumps({"ok": True, "restored": str(CONFIG_FILE)}))
+        return 0
+    return 1
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="agentdeck", description="AgentDeck — Autonomous Multi-Agent Orchestrator for Herdr")
+    p.add_argument("--version", action="version", version=f"AgentDeck {lib_paths.VERSION}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Run system and installation diagnostics")
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_proj = sub.add_parser("project")
+    sp_proj = p_proj.add_subparsers(dest="action", required=True)
+    p_reg = sp_proj.add_parser("register")
+    p_reg.add_argument("path")
+    p_reg.add_argument("--name")
+    p_reg.add_argument("--profile", choices=["eco", "balanced", "performance", "deep-review"])
+    p_reg.set_defaults(func=cmd_project_register)
+    p_pls = sp_proj.add_parser("list")
+    p_pls.set_defaults(func=cmd_project_list)
+    p_pset = sp_proj.add_parser("set-profile")
+    p_pset.add_argument("project")
+    p_pset.add_argument("profile", choices=["eco", "balanced", "performance", "deep-review"])
+    p_pset.set_defaults(func=cmd_project_set_profile)
+    p_prm = sp_proj.add_parser("remove")
+    p_prm.add_argument("project")
+    p_prm.set_defaults(func=cmd_project_remove)
+    p_ppin = sp_proj.add_parser("pin")
+    p_ppin.add_argument("project")
+    p_ppin.add_argument("--unpin", action="store_true")
+    p_ppin.set_defaults(func=cmd_project_pin)
+    p_pdisc = sp_proj.add_parser("discover")
+    p_pdisc.add_argument("project")
+    p_pdisc.set_defaults(func=cmd_project_discover)
+    p_pcont = sp_proj.add_parser("continue")
+    p_pcont.add_argument("project")
+    p_pcont.set_defaults(func=cmd_project_continue)
+    p_pgit = sp_proj.add_parser("set-git-policy")
+    p_pgit.add_argument("project")
+    p_pgit.add_argument("--auto-commit", type=_parse_bool, default=None)
+    p_pgit.add_argument("--auto-push", type=_parse_bool, default=None)
+    p_pgit.add_argument("--auto-merge", type=_parse_bool, default=None)
+    p_pgit.add_argument("--auto-deploy", type=_parse_bool, default=None)
+    p_pgit.add_argument("--convention", choices=["conventional", "free"], default=None)
+    p_pgit.add_argument("--review-before-commit", type=_parse_bool, default=None)
+    p_pgit.add_argument("--test-before-commit", type=_parse_bool, default=None)
+    p_pgit.set_defaults(func=cmd_project_set_git_policy)
+
+    p_role = sub.add_parser("role")
+    p_role.add_argument("action", choices=["list", "inspect", "enable", "disable", "set-provider", "validate"])
+    p_role.add_argument("role_id", nargs="?")
+    p_role.add_argument("provider", nargs="?")
+    p_role.add_argument("--project")
+    p_role.set_defaults(func=cmd_role)
+
+    p_mem = sub.add_parser("memory")
+    p_mem.add_argument("action", choices=["status", "show", "update", "refresh", "compact", "export", "reset"])
+    p_mem.add_argument("project")
+    p_mem.add_argument("--last-session")
+    p_mem.add_argument("--progress")
+    p_mem.add_argument("--decision")
+    p_mem.add_argument("--next-step")
+    p_mem.add_argument("--confirm", action="store_true")
+    p_mem.set_defaults(func=cmd_memory)
+
+    p_git = sub.add_parser("git")
+    p_git.add_argument("action", choices=["status", "diff", "worktrees", "snapshot", "commit"])
+    p_git.add_argument("project")
+    p_git.add_argument("--message")
+    p_git.add_argument("--files")
+    p_git.add_argument("--task-id")
+    p_git.add_argument("--task-type")
+    p_git.add_argument("--test-status", default="not_run")
+    p_git.add_argument("--no-review-done", action="store_true")
+    p_git.add_argument("--caller-role", default="leader")
+    p_git.set_defaults(func=cmd_git)
+
+    p_task = sub.add_parser("task")
+    p_task.add_argument("action", choices=["classify", "create", "list", "update"])
+    p_task.add_argument("--project")
+    p_task.add_argument("--text")
+    p_task.add_argument("--title")
+    p_task.add_argument("--description")
+    p_task.add_argument("--task-id")
+    p_task.add_argument("--role")
+    p_task.add_argument("--provider")
+    p_task.add_argument("--deps")
+    p_task.add_argument("--scope")
+    p_task.add_argument("--priority")
+    p_task.add_argument("--status")
+    p_task.add_argument("--summary")
+    p_task.add_argument("--test-status")
+    p_task.add_argument("--review-status")
+    p_task.add_argument("--worker")
+    p_task.add_argument("--retry-reason")
+    p_task.add_argument("--dispatch", action="store_true")
+    p_task.add_argument("--profile", choices=["eco", "balanced", "performance", "deep-review"])
+    p_task.add_argument("--no-review", action="store_true")
+    p_task.add_argument("--no-test", action="store_true")
+    p_task.set_defaults(func=cmd_task)
+
+    p_tl = sub.add_parser("timeline")
+    p_tl.add_argument("--project")
+    p_tl.add_argument("--limit", type=int, default=30)
+    p_tl.set_defaults(func=cmd_timeline)
+
+    p_set = sub.add_parser("settings")
+    p_set.add_argument("action", choices=["show", "set"])
+    p_set.add_argument("--default-profile")
+    p_set.add_argument("--max-active-agents", type=int)
+    p_set.add_argument("--max-active-projects", type=int)
+    p_set.add_argument("--max-retry-rounds", type=int)
+    p_set.add_argument("--min-available-ram-mb", type=int)
+    p_set.set_defaults(func=cmd_settings)
+
+    p_lead = sub.add_parser("leader")
+    sp_lead = p_lead.add_subparsers(dest="action", required=True)
+    p_lstart = sp_lead.add_parser("start")
+    p_lstart.add_argument("project")
+    p_lstart.add_argument("--focus", action="store_true")
+    p_lstart.add_argument("--no-focus", action="store_true")
+    p_lstart.set_defaults(func=cmd_leader_start)
+
+    p_wrk = sub.add_parser("worker")
+    sp_wrk = p_wrk.add_subparsers(dest="action", required=True)
+    p_wstart = sp_wrk.add_parser("start")
+    p_wstart.add_argument("project")
+    p_wstart.add_argument(
+        "--role",
+        required=True,
+        choices=[
+            "codex-worker", "codex-reviewer", "agy-worker",
+            "architect", "backend-developer", "frontend-developer",
+            "ml-engineer", "code-reviewer", "tester", "devops-engineer",
+        ],
+    )
+    p_wstart.add_argument("--provider", choices=["codex", "antigravity"])
+    p_wstart.add_argument("--parent", required=True)
+    p_wstart.add_argument("--task", required=True)
+    p_wstart.add_argument("--task-id")
+    p_wstart.add_argument("--name")
+    p_wstart.add_argument("--profile", choices=["eco", "balanced", "performance", "deep-review"])
+    p_wstart.add_argument("--allow-project-worker-override", action="store_true")
+    p_wstart.set_defaults(func=cmd_worker_start)
+
+    p_wrel = sp_wrk.add_parser("release")
+    p_wrel.add_argument("terminal")
+    p_wrel.add_argument("--accepted", action="store_true")
+    p_wrel.add_argument("--no-dispatch", action="store_true")
+    p_wrel.set_defaults(func=cmd_worker_release)
+
+    p_stat = sub.add_parser("status")
+    p_stat.set_defaults(func=cmd_status)
+
+    p_sync = sub.add_parser("sync")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_q = sub.add_parser("queue")
+    p_q.add_argument("action", choices=["list", "cancel", "dispatch", "clear"])
+    p_q.add_argument("--id", dest="queue_id")
+    p_q.set_defaults(func=cmd_queue)
+
+    p_stop = sub.add_parser("stop")
+    p_stop.add_argument("terminal")
+    p_stop.add_argument("--allow-leader", action="store_true")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_cfg = sub.add_parser("config")
+    p_cfg.add_argument("action", choices=["check", "backup", "restore"])
+    p_cfg.set_defaults(func=cmd_config)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

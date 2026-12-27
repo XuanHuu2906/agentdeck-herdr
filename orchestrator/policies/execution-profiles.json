@@ -1,0 +1,35 @@
+{
+  "version": "1.0.0",
+  "default": "balanced",
+  "profiles": {
+    "eco": {
+      "description": "Leader handles tasks directly. Never spawns a Worker.",
+      "max_workers_per_project": 0,
+      "max_agents_in_project": 1,
+      "allow_worker_spawn": false,
+      "requires_explicit_request": false
+    },
+    "balanced": {
+      "description": "Default profile. Leader evaluates tasks and spawns at most 1 Worker when genuinely needed.",
+      "max_workers_per_project": 1,
+      "max_agents_in_project": 2,
+      "allow_worker_spawn": true,
+      "requires_explicit_request": false
+    },
+    "performance": {
+      "description": "Allows up to 2 independent Workers per project for parallel work.",
+      "max_workers_per_project": 2,
+      "max_agents_in_project": 3,
+      "allow_worker_spawn": true,
+      "requires_explicit_request": false
+    },
+    "deep-review": {
+      "description": "Up to 4 Agents total (including Leader). Only when explicitly requested by user; 3 Workers require explicit --allow-project-worker-override while still respecting global max_active_agents.",
+      "max_workers_per_project": 2,
+      "max_workers_with_override": 3,
+      "max_agents_in_project": 4,
+      "allow_worker_spawn": true,
+      "requires_explicit_request": true
+    }
+  }
+}

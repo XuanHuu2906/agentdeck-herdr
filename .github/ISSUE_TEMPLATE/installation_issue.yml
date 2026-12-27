@@ -1,0 +1,17 @@
+name: Installation / Compatibility Issue
+description: Report an installer, uninstaller, or Linux distribution compatibility issue
+labels: ["installation"]
+body:
+  - type: input
+    id: distro
+    attributes:
+      label: Linux distribution and version
+      placeholder: "e.g., Fedora Workstation 42"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of `./install.sh --check` or `./doctor.sh`
+    validations:
+      required: true

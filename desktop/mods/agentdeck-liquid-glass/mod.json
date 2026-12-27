@@ -1,0 +1,6 @@
+{
+  "name": "agentdeck-liquid-glass",
+  "version": "0.1.0-beta",
+  "description": "AgentDeck Liquid Glass multi-agent workspace mod for Herdr Desktop",
+  "main": "main.js"
+}

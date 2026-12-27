@@ -1,0 +1,16 @@
+AgentDeck (agentdeck-herdr)
+Copyright 2026 AgentDeck Contributors
+
+This product is an independent community open-source project built for Herdr
+and licensed under the Apache License, Version 2.0.
+
+Layout Provenance Notice:
+The Liquid Glass desktop layout (`desktop/layouts/agentdeck-liquid-glass.json`)
+was designed by adapting the structural pattern of Herdr Desktop's built-in
+`board` layout (topbar, stage, terminal workspace, and references to Herdr's
+built-in `files` and `changes` mods) and substantially extending it with the
+AgentDeck Liquid Glass mod, theme, icons, and orchestrator integration.
+
+AgentDeck is not affiliated with, endorsed by, or developed by Herdr,
+OpenAI, Google, Anthropic, or Apple. All third-party product names and
+trademarks belong to their respective owners.

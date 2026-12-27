@@ -1,0 +1,13 @@
+{
+  "name": "atlas-api",
+  "default_profile": "balanced",
+  "git_policy": {
+    "auto_commit": true,
+    "auto_push": false,
+    "auto_merge": false,
+    "auto_deploy": false,
+    "commit_convention": "conventional",
+    "review_before_commit": true,
+    "test_before_commit": true
+  }
+}

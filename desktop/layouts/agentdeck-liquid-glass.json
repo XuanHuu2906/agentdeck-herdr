@@ -1,0 +1,150 @@
+{
+  "id": "root",
+  "type": "column",
+  "title": "AgentDeck · Liquid Glass",
+  "titlebar": "none",
+  "window_blur": true,
+  "theme": "agentdeck-liquid-glass",
+  "preview": "mods/agentdeck-liquid-glass/preview.svg",
+  "font": "JetBrains Mono",
+  "font_size": 13,
+  "ui_font": "Inter",
+  "terminal_opacity": 0.94,
+  "terminal_padding": [12, 10],
+  "background": {
+    "image": "backgrounds/agentdeck-aurora.png",
+    "fit": "cover"
+  },
+  "padding": [10, 12],
+  "gap": 10,
+  "resizable": false,
+  "children": [
+    {
+      "id": "lg4-topbar",
+      "type": "block",
+      "size": { "px": 44 },
+      "window_drag": true,
+      "content": { "mod": "agentdeck-liquid-glass", "props": { "role": "topbar" } }
+    },
+    {
+      "id": "lg4-body",
+      "type": "row",
+      "gap": 10,
+      "resizable": true,
+      "divider": { "width": 1, "color": "#00000000", "hover": "#70b5ff44" },
+      "children": [
+        {
+          "id": "lg4-sidebar",
+          "type": "block",
+          "size": { "px": 240 },
+          "min": 56,
+          "max": 360,
+          "radius": 20,
+          "background": "#0b122674",
+          "border": { "width": 1, "color": "#ffffff1e" },
+          "shadow": "lg",
+          "content": { "mod": "agentdeck-liquid-glass", "props": { "role": "sidebar" } }
+        },
+        {
+          "id": "lg4-center",
+          "type": "column",
+          "gap": 10,
+          "resizable": true,
+          "divider": { "width": 1, "color": "#00000000", "hover": "#70b5ff44" },
+          "children": [
+            {
+              "id": "lg4-stage",
+              "type": "block",
+              "size": { "px": 228 },
+              "min": 46,
+              "max": 580,
+              "radius": 20,
+              "background": "#0b122666",
+              "border": { "width": 1, "color": "#ffffff1e" },
+              "shadow": "lg",
+              "content": { "mod": "agentdeck-liquid-glass", "props": { "role": "stage" } }
+            },
+            {
+              "id": "lg4-terminal-shell",
+              "type": "column",
+              "radius": 20,
+              "background": "#080d1cf0",
+              "border": { "width": 1, "color": "#ffffff20" },
+              "shadow": "lg",
+              "resizable": false,
+              "children": [
+                {
+                  "id": "lg4-termbar",
+                  "type": "block",
+                  "size": { "px": 36 },
+                  "content": { "mod": "agentdeck-liquid-glass", "props": { "role": "termbar" } }
+                },
+                {
+                  "id": "lg4-terminals",
+                  "type": "block",
+                  "padding": [6, 8],
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "gap": 8,
+                      "radius": 14,
+                      "background": "#080d1cf0",
+                      "border": { "width": 1, "color": "#ffffff12" },
+                      "focus": { "width": 1, "color": "#60a5fa5c" },
+                      "lone": true,
+                      "veil": 0.16,
+                      "header": {
+                        "content": { "mod": "agentdeck-liquid-glass", "props": { "role": "pane" } },
+                        "height": 29,
+                        "position": "top",
+                        "reveal": "always"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "lg4-right-panel",
+          "type": "column",
+          "hidden": true,
+          "size": { "px": 310 },
+          "min": 230,
+          "max": 560,
+          "radius": 20,
+          "background": "#0b12268a",
+          "border": { "width": 1, "color": "#ffffff1e" },
+          "shadow": "lg",
+          "resizable": false,
+          "children": [
+            {
+              "id": "lg4-rightbar",
+              "type": "block",
+              "size": { "px": 42 },
+              "content": { "mod": "agentdeck-liquid-glass", "props": { "role": "rightbar" } }
+            },
+            {
+              "id": "lg4-right-stack",
+              "type": "stack",
+              "active": "lg4-files",
+              "children": [
+                {
+                  "id": "lg4-files",
+                  "type": "block",
+                  "content": { "mod": "files", "props": { "bare": true } }
+                },
+                {
+                  "id": "lg4-changes",
+                  "type": "block",
+                  "content": { "mod": "changes", "props": { "bare": true } }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

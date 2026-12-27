@@ -1,0 +1,22 @@
+name: Bug Report
+description: Report a bug in AgentDeck
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly. Do NOT paste API keys, tokens, or personal credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `agentdeck doctor`
+      description: Paste sanitized output (no credentials or private paths).

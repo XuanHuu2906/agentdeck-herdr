@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# AgentDeck session-only Leader CLI guard for `codex`.
+# Active ONLY when AGENTDECK_ROLE=leader (never modifies global PATH or user configs).
+
+if [[ "${AGENTDECK_ROLE:-}" == "leader" && -z "${AGENTDECK_ALLOW_DIRECT_CLI:-}" ]]; then
+  ORCH_BIN="${AGENTDECK_ORCH_BIN:-agentdeck}"
+  PROJECT="${AGENTDECK_PROJECT:-<project>}"
+  PARENT="${HC_TERMINAL_ID:-<leader_terminal>}"
+  if [[ -n "${AGENTDECK_ORCH_LOG:-}" ]]; then
+    mkdir -p "$(dirname "$AGENTDECK_ORCH_LOG")" 2>/dev/null || true
+    printf '{"ts_ms":%s,"event":"direct_cli_blocked","cli":"codex","project":"%s","parent":"%s"}\n' \
+      "$(date +%s%3N)" "$PROJECT" "$PARENT" >> "$AGENTDECK_ORCH_LOG" 2>/dev/null || true
+  fi
+  cat >&2 <<EOF
+[AgentDeck Guard] Direct \`codex\` execution is BLOCKED inside an AgentDeck Leader session.
+Do NOT bypass the orchestrator with \`codex exec\` or shell background processes.
+Spawn a managed Worker so it appears on the Agent Board with its own terminal, Resource Monitor tracking, and MCP reporting:
+  ${ORCH_BIN} worker start ${PROJECT} --role backend-developer --provider codex --parent "${PARENT}" --task "<concise task>"
+EOF
+  exit 126
+fi
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IFS=':' read -r -a PATH_PARTS <<< "${PATH:-}"
+CLEAN_PATH=""
+for p in "${PATH_PARTS[@]}"; do
+  [[ -z "$p" || "$p" == "$SELF_DIR" ]] && continue
+  CLEAN_PATH="${CLEAN_PATH:+${CLEAN_PATH}:}${p}"
+done
+REAL_BIN="$(PATH="$CLEAN_PATH" command -v codex || true)"
+if [[ -z "$REAL_BIN" ]]; then
+  echo "codex: command not found" >&2
+  exit 127
+fi
+exec "$REAL_BIN" "$@"

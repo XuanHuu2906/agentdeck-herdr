@@ -16,8 +16,29 @@ development workspace for Herdr on Linux.
 - **Liquid Glass Desktop UI** for Herdr Desktop with Agent Board, Task Board,
   Memory Panel, Timeline, Queue, Settings, and full process-tree RAM/PSS/CPU
   monitoring.
-- **Safe Public Defaults:** `balanced` profile, `auto_commit=false`,
+- **Safe Public Defaults:** `balanced` profile, `auto` delegation mode, `auto_commit=false`,
   `auto_push=false`, opt-in MCP auto-reporting, zero telemetry.
+- **Managed Delegation Enforcement & Persistent Leader Policy:**
+  - Every Leader started via `agentdeck leader start` automatically receives the
+    persistent Leader bootstrap policy (`templates/leader-bootstrap.md`) and
+    session-only environment without overwriting repository `AGENTS.md` or
+    global CLI configs.
+  - Per-project **Delegation Mode** (`auto`, `leader-only`, `delegate-first`,
+    `review-only`) and **Implementation Provider** (`auto`, `codex`,
+    `antigravity`) persisted independently of Execution Profile, configurable
+    via CLI (`agentdeck project set-delegation`) and the Project Settings dialog.
+  - **Technical Guardrails vs Prompt Guidance:** Execution Profile caps (`eco`,
+    `balanced`, `performance`), event-driven Queue auto-sync (`queue watch`
+    over `hc events` with `fcntl.flock` duplicate-dispatch prevention, exiting
+    when empty), `leader-only` rejection (exit 3), `task create --scope`
+    overlap check against running tasks, post-spawn `hc get` verification
+    (`verified: true`), Linux `/proc` MCP parent verification, and the
+    session-only `leader-guard` `PATH` shim (blocking direct `codex` / `agy`
+    shell calls with exit 126) are technically enforced. Natural-language
+    delegation recognition, `delegate-first` / `review-only` workflow
+    discipline (preventing Leader self-edits in `review-only`), OS-level file
+    isolation between parallel Workers in the same worktree, and avoiding
+    explicit absolute-path CLI bypasses remain prompt-guided.
 
 ## Tested Platform
 

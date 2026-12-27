@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import platform
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -514,6 +517,48 @@ def _mark_completed(project: str, task_id: str, worker_id: str) -> None:
     _save_json(COMPLETED_FILE, cdata)
 
 
+@contextlib.contextmanager
+def _queue_lock():
+    """Exclusive file lock serializing queue enqueue/dispatch/cancel to prevent duplicate dispatch."""
+    lock_path = QUEUE_FILE.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _ensure_queue_watcher(cfg: dict[str, Any]) -> bool:
+    """Starts a singleton event-driven `queue watch` process ONLY while the queue is non-empty."""
+    if os.environ.get("AGENTDECK_NO_QUEUE_WATCHER") == "1":
+        return False
+    wlock = QUEUE_FILE.with_suffix(".watcher.lock")
+    wlock.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with wlock.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except BlockingIOError:
+        return False  # Watcher already running
+    except OSError:
+        return False
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "queue", "watch"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        _log_event(cfg, "queue_watcher_started")
+        return True
+    except OSError:
+        return False
+
+
 def _enqueue_task(
     cfg: dict[str, Any],
     *,
@@ -526,43 +571,50 @@ def _enqueue_task(
     allow_override: bool,
     reason: str,
 ) -> dict[str, Any]:
-    qdata = _load_json(QUEUE_FILE, {"queue": []})
-    # Avoid duplicate queued entries for the same (project, task_id)
-    for existing in qdata["queue"]:
-        if existing.get("project") == project and existing.get("task_id") == task_id:
-            return existing
-    now_ms = int(time.time() * 1000)
-    ttl_s = cfg.get("queue", {}).get("ttl_seconds", 600)
-    entry = {
-        "queue_id": f"q-{now_ms}",
-        "project": project,
-        "role": role,
-        "parent": parent,
-        "task_id": task_id,
-        "profile": profile,
-        "allow_override": allow_override,
-        "task_sha256": hashlib.sha256(task.encode("utf-8")).hexdigest()[:16],
-        "task": task,
-        "reason": reason,
-        "created_ms": now_ms,
-        "expires_ms": now_ms + int(ttl_s * 1000),
-    }
-    qdata["queue"].append(entry)
-    _save_json(QUEUE_FILE, qdata)
-    _log_event(cfg, "task_queued", queue_id=entry["queue_id"], project=project, role=role, task_id=task_id, reason=reason)
+    with _queue_lock():
+        qdata = _load_json(QUEUE_FILE, {"queue": []})
+        # Avoid duplicate queued entries for the same (project, task_id)
+        for existing in qdata["queue"]:
+            if existing.get("project") == project and existing.get("task_id") == task_id:
+                return existing
+        now_ms = int(time.time() * 1000)
+        ttl_s = cfg.get("queue", {}).get("ttl_seconds", 600)
+        entry = {
+            "queue_id": f"q-{now_ms}",
+            "project": project,
+            "role": role,
+            "parent": parent,
+            "task_id": task_id,
+            "profile": profile,
+            "allow_override": allow_override,
+            "task_sha256": hashlib.sha256(task.encode("utf-8")).hexdigest()[:16],
+            "task": task,
+            "reason": reason,
+            "created_ms": now_ms,
+            "expires_ms": now_ms + int(ttl_s * 1000),
+        }
+        qdata["queue"].append(entry)
+        _save_json(QUEUE_FILE, qdata)
+        _log_event(cfg, "task_queued", queue_id=entry["queue_id"], project=project, role=role, task_id=task_id, reason=reason)
+    _ensure_queue_watcher(cfg)
     return entry
 
 
-def _resolve_worker_backend(role: str, project: str, provider_override: str | None = None) -> tuple[str, str, str]:
-    """Maps legacy or Phase 3.1 role IDs to (backend_kind, semantic_role_id, role_prompt_snippet)."""
+def _resolve_worker_backend(
+    role: str,
+    project: str,
+    provider_override: str | None = None,
+    default_impl_provider: str | None = None,
+) -> tuple[str, str, str, str]:
+    """Maps legacy or Phase 3.1 role IDs to (backend_kind, semantic_role_id, resolved_provider, role_prompt_snippet)."""
     legacy_map = {
-        "codex-worker": ("codex-worker", "backend-developer"),
-        "codex-reviewer": ("codex-reviewer", "code-reviewer"),
-        "agy-worker": ("agy-worker", "frontend-developer"),
+        "codex-worker": ("codex-worker", "backend-developer", "codex"),
+        "codex-reviewer": ("codex-reviewer", "code-reviewer", "codex"),
+        "agy-worker": ("agy-worker", "frontend-developer", "antigravity"),
     }
     if role in legacy_map:
-        backend, sem = legacy_map[role]
-        return backend, sem, ""
+        backend, sem, prov = legacy_map[role]
+        return backend, sem, prov, ""
 
     r = lib_roles.inspect_role(role, project=project)
     if not r:
@@ -571,7 +623,10 @@ def _resolve_worker_backend(role: str, project: str, provider_override: str | No
         raise ValueError(f"Role '{role}' is disabled.")
     if role == "leader":
         raise ValueError("Cannot spawn 'leader' as a sub-worker.")
-    prov = (provider_override or r.get("preferred_provider") or "codex").lower()
+    effective_override = provider_override
+    if not effective_override and not r.get("read_only") and default_impl_provider in ("codex", "antigravity"):
+        effective_override = default_impl_provider
+    prov = (effective_override or r.get("preferred_provider") or "codex").lower()
     if prov == "claude":
         raise ValueError("Provider 'claude' is not authenticated.")
     if prov == "codex":
@@ -580,7 +635,138 @@ def _resolve_worker_backend(role: str, project: str, provider_override: str | No
         backend = "agy-worker"
     else:
         raise ValueError(f"Unsupported provider: {prov}")
-    return backend, role, lib_roles.render_single_role_prompt(role, project=project)
+    return backend, role, prov, lib_roles.render_single_role_prompt(role, project=project)
+
+
+def _leader_guard_dir() -> Path:
+    return Path(__file__).resolve().parent / "leader-guard"
+
+
+def _build_leader_bootstrap_prompt(
+    cfg: dict[str, Any],
+    *,
+    project: str,
+    proj_path: Path,
+    profile: str,
+    delegation_mode: str,
+    impl_provider: str,
+    orch_bin: str,
+) -> str:
+    eff_git = lib_memory.get_project_git_policy(project, proj_path, cfg.get("git_policy"))
+    role_prompt = lib_roles.render_single_role_prompt("leader", project=project)
+    tmpl_path = TEMPLATES_DIR / "leader-bootstrap.md"
+    if tmpl_path.exists():
+        tmpl = tmpl_path.read_text(encoding="utf-8")
+    else:
+        tmpl = (
+            "[AGENTDECK LEADER BOOTSTRAP]\n"
+            "Project: {{project_name}} ({{project_path}})\n"
+            "Orchestrator: {{orch_bin}} | Profile: {{profile}} | Delegation: {{delegation_mode}} | Impl Provider: {{implementation_provider}}\n"
+            "{{role_prompt}}\n"
+            "NEVER run `codex exec` or `agy` directly via shell. Always use `{{orch_bin}} worker start`.\n"
+        )
+    rendered = (
+        tmpl.replace("{{project_name}}", project)
+        .replace("{{project_path}}", str(proj_path))
+        .replace("{{orch_bin}}", orch_bin)
+        .replace("{{profile}}", profile)
+        .replace("{{delegation_mode}}", delegation_mode)
+        .replace("{{implementation_provider}}", impl_provider)
+        .replace("{{auto_commit}}", "ON" if eff_git.get("auto_commit", False) else "OFF")
+        .replace("{{auto_push}}", "ON" if eff_git.get("auto_push", False) else "OFF")
+        .replace("{{role_prompt}}", role_prompt)
+    )
+    # Persist rendered policy inside AgentDeck's own project memory dir (never touches user repo files)
+    pid = lib_memory.stable_project_id(proj_path)
+    mdir = lib_memory.project_memory_dir(pid)
+    mdir.mkdir(parents=True, exist_ok=True)
+    lib_storage.atomic_write_text(mdir / "leader-bootstrap.md", rendered, max_bytes=lib_memory.MAX_MD_BYTES)
+    return rendered
+
+
+def _build_leader_argv(
+    cfg: dict[str, Any],
+    *,
+    project: str,
+    proj_path: Path,
+    profile: str,
+    delegation_mode: str,
+    impl_provider: str,
+    orch_bin: str,
+    bootstrap_prompt: str,
+) -> tuple[list[str], bool]:
+    guard_dir = _leader_guard_dir()
+    guard_active = False
+    cur_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    if guard_dir.is_dir():
+        for shim in ("codex", "agy"):
+            sp = guard_dir / shim
+            if sp.is_file():
+                try:
+                    sp.chmod(sp.stat().st_mode | 0o111)
+                except OSError:
+                    pass
+        guarded_path = f"{guard_dir}:{cur_path}"
+        guard_active = True
+    else:
+        guarded_path = cur_path
+    orch_log = str(cfg.get("orchestrator_log", str(LOGS_DIR / "orchestrator.jsonl")))
+    real_agy = _resolve_bin("agy")
+    argv = [
+        "env",
+        f"PATH={guarded_path}",
+        "AGENTDECK_ROLE=leader",
+        f"AGENTDECK_PROJECT={project}",
+        f"AGENTDECK_PROJECT_PATH={proj_path}",
+        f"AGENTDECK_ORCH_BIN={orch_bin}",
+        f"AGENTDECK_DELEGATION_MODE={delegation_mode}",
+        f"AGENTDECK_PROFILE={profile}",
+        f"AGENTDECK_IMPL_PROVIDER={impl_provider}",
+        f"AGENTDECK_ORCH_LOG={orch_log}",
+        real_agy,
+        "--no-server",
+        "-i",
+        bootstrap_prompt,
+    ]
+    return argv, guard_active
+
+
+def _verify_spawned_worker(
+    worker_addr: str,
+    *,
+    expected_parent: str,
+    expected_project: str,
+    expected_role: str,
+    expected_provider: str,
+    expected_task_id: str,
+) -> dict[str, Any]:
+    """Queries herdr-core via `hc get` to confirm real managed Worker visibility and metadata."""
+    proc = _run_cmd(["hc", "get", worker_addr, "--json"], timeout_s=10.0)
+    if proc.returncode != 0:
+        return {"verified": False, "reason": proc.stderr.strip() or f"hc get exited {proc.returncode}"}
+    try:
+        rec = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {"verified": False, "reason": "invalid_json_from_hc_get"}
+    labels = rec.get("labels") or {}
+    checks = {
+        "address_match": rec.get("address") == worker_addr,
+        "parent_match": rec.get("parent") == expected_parent,
+        "managed_label": labels.get("herdr.orch.managed") == "1",
+        "project_label": labels.get("herdr.orch.project") == expected_project,
+        "role_label": labels.get("herdr.orch.role") == expected_role,
+        "provider_label": labels.get("herdr.orch.provider") == expected_provider,
+        "task_id_label": labels.get("herdr.orch.task_id") == expected_task_id,
+    }
+    return {
+        "verified": all(checks.values()),
+        "terminal": rec.get("address"),
+        "parent": rec.get("parent"),
+        "state": rec.get("state"),
+        "cwd": _terminal_cwd(rec),
+        "labels": labels,
+        "checks": checks,
+    }
 
 
 def _spawn_worker_internal(
@@ -588,12 +774,13 @@ def _spawn_worker_internal(
     *,
     project: str,
     role: str,
-    parent: str,
+    parent: str | None,
     task: str,
     task_id: str,
     profile: str | None = None,
     provider: str | None = None,
     allow_override: bool = False,
+    allow_delegation_override: bool = False,
     name: str | None = None,
     enqueue_on_limit: bool = True,
 ) -> tuple[int, dict[str, Any]]:
@@ -609,6 +796,24 @@ def _spawn_worker_internal(
     proj_path = Path(proj["path"]).resolve()
     _verify_mcp_security(cfg, proj_path)
 
+    resolved_parent = parent
+    if not resolved_parent or resolved_parent == "auto":
+        resolved_parent = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not resolved_parent:
+        return 1, {"ok": False, "error": "Missing --parent terminal ID (and HC_TERMINAL_ID is not set)."}
+
+    del_pol = lib_memory.get_project_delegation_policy(project, proj_path, cfg)
+    delegation_mode = del_pol["delegation_mode"]
+    impl_provider = del_pol["implementation_provider"]
+    if delegation_mode == "leader-only" and not allow_delegation_override:
+        _log_event(cfg, "worker_rejected_by_delegation_mode", project=project, delegation_mode=delegation_mode, task_id=task_id)
+        return 3, {
+            "ok": False,
+            "queued": False,
+            "error": "delegation_mode_disallows_worker: leader-only",
+            "delegation_mode": delegation_mode,
+        }
+
     live_terms = _hc_live_terminals()
 
     # Prevent duplicate active worker for the same (project, task_id)
@@ -617,14 +822,14 @@ def _spawn_worker_internal(
         if labels.get("herdr.orch.project") == project and labels.get("herdr.orch.task_id") == task_id:
             return 1, {"ok": False, "error": f"duplicate_worker_for_task: {t.get('address')}"}
 
-    parent_rec = next((t for t in live_terms if t.get("address") == parent), None)
+    parent_rec = next((t for t in live_terms if t.get("address") == resolved_parent), None)
     if parent_rec is None:
-        return 1, {"ok": False, "error": f"Parent terminal {parent} is not live."}
+        return 1, {"ok": False, "error": f"Parent terminal {resolved_parent} is not live."}
     parent_status = _terminal_status(parent_rec)
     if parent_status == "blocked":
-        return 1, {"ok": False, "error": f"Parent terminal {parent} is blocked awaiting approval."}
+        return 1, {"ok": False, "error": f"Parent terminal {resolved_parent} is blocked awaiting approval."}
     if parent_status is None:
-        return 1, {"ok": False, "error": f"Parent terminal {parent} is not an active AI agent."}
+        return 1, {"ok": False, "error": f"Parent terminal {resolved_parent} is not an active AI agent."}
 
     pname, _ = _resolve_profile(cfg, profile)
     allowed, reason, snap = _check_budget(
@@ -644,7 +849,7 @@ def _spawn_worker_internal(
                 cfg,
                 project=project,
                 role=role,
-                parent=parent,
+                parent=resolved_parent,
                 task_id=task_id,
                 task=task,
                 profile=pname,
@@ -655,7 +860,12 @@ def _spawn_worker_internal(
         return 2, {"ok": False, "queued": False, "reason": reason, "budget": snap}
 
     try:
-        backend_role, sem_role, role_snippet = _resolve_worker_backend(role, project, provider_override=provider)
+        backend_role, sem_role, resolved_provider, role_snippet = _resolve_worker_backend(
+            role,
+            project,
+            provider_override=provider,
+            default_impl_provider=impl_provider,
+        )
     except ValueError as exc:
         return 1, {"ok": False, "error": str(exc)}
 
@@ -681,19 +891,23 @@ def _spawn_worker_internal(
     mcp_auto = bool((cfg.get("mcp") or {}).get("auto_reporting", False))
     approval_mode = "approve" if mcp_auto else "prompt"
 
+    space_label = proj.get("space_name") or project
     common_labels = [
         "--label", "herdr.orch.managed=1",
         "--label", f"herdr.orch.role={sem_role}",
+        "--label", f"herdr.orch.provider={resolved_provider}",
         "--label", f"herdr.orch.project={project}",
+        "--label", f"herdr.orch.space={space_label}",
         "--label", f"herdr.orch.task_id={task_id}",
         "--label", f"herdr.orch.profile={pname}",
+        "--label", f"herdr.orch.delegation_mode={delegation_mode}",
     ]
 
     if backend_role in ("codex-worker", "codex-reviewer"):
         cmd = [
             "hc", "run", "--json", "--bg",
             "--name", worker_name,
-            "--parent", parent,
+            "--parent", resolved_parent,
             "--cwd", str(proj_path),
             *common_labels,
             "--",
@@ -722,7 +936,7 @@ def _spawn_worker_internal(
         cmd = [
             "hc", "run", "--json", "--bg",
             "--name", worker_name,
-            "--parent", parent,
+            "--parent", resolved_parent,
             "--cwd", str(proj_path),
             *common_labels,
             "--",
@@ -736,58 +950,90 @@ def _spawn_worker_internal(
         return 1, {"ok": False, "error": proc.stderr.strip() or proc.stdout.strip()}
 
     launched = json.loads(proc.stdout)
+    worker_addr = launched.get("address")
+    verification = (
+        _verify_spawned_worker(
+            worker_addr,
+            expected_parent=resolved_parent,
+            expected_project=project,
+            expected_role=sem_role,
+            expected_provider=resolved_provider,
+            expected_task_id=task_id,
+        )
+        if worker_addr
+        else {"verified": False, "reason": "missing_worker_address"}
+    )
     _log_event(
         cfg,
         "worker_started",
         project=project,
-        role=role,
+        role=sem_role,
+        provider=resolved_provider,
         profile=pname,
-        worker=launched.get("address"),
-        parent=parent,
+        delegation_mode=delegation_mode,
+        worker=worker_addr,
+        parent=resolved_parent,
         task_id=task_id,
+        verified=verification.get("verified", False),
     )
-    return 0, {"ok": True, "queued": False, "worker": launched, "task_id": task_id, "profile": pname, "budget": snap}
+    return 0, {
+        "ok": True,
+        "queued": False,
+        "worker": launched,
+        "role": sem_role,
+        "provider": resolved_provider,
+        "parent": resolved_parent,
+        "task_id": task_id,
+        "profile": pname,
+        "delegation_mode": delegation_mode,
+        "verified": verification.get("verified", False),
+        "verification": verification,
+        "budget": snap,
+    }
 
 
 def _dispatch_queue_internal(cfg: dict[str, Any]) -> dict[str, Any]:
-    qdata = _load_json(QUEUE_FILE, {"queue": []})
-    now_ms = int(time.time() * 1000)
-    remaining: list[dict[str, Any]] = []
-    dispatched: list[dict[str, Any]] = []
-    pruned: list[dict[str, Any]] = []
+    with _queue_lock():
+        qdata = _load_json(QUEUE_FILE, {"queue": []})
+        if not qdata.get("queue"):
+            return {"ok": True, "dispatched": [], "pruned": [], "remaining": 0}
+        now_ms = int(time.time() * 1000)
+        remaining: list[dict[str, Any]] = []
+        dispatched: list[dict[str, Any]] = []
+        pruned: list[dict[str, Any]] = []
 
-    for entry in qdata.get("queue", []):
-        qid = entry.get("queue_id")
-        expires_ms = entry.get("expires_ms")
-        if expires_ms and now_ms > expires_ms:
-            pruned.append({"queue_id": qid, "reason": "expired"})
-            _log_event(cfg, "queue_pruned", queue_id=qid, reason="expired")
-            continue
-        if _is_completed(entry["project"], entry["task_id"]):
-            pruned.append({"queue_id": qid, "reason": "already_completed"})
-            _log_event(cfg, "queue_pruned", queue_id=qid, reason="already_completed")
-            continue
-        rc, res = _spawn_worker_internal(
-            cfg,
-            project=entry["project"],
-            role=entry["role"],
-            parent=entry["parent"],
-            task=entry["task"],
-            task_id=entry["task_id"],
-            profile=entry.get("profile"),
-            allow_override=bool(entry.get("allow_override", False)),
-            enqueue_on_limit=False,
-        )
-        if rc == 0:
-            dispatched.append({"queue_id": qid, "worker": res.get("worker", {}).get("address"), "task_id": entry["task_id"]})
-        elif rc == 2:
-            # Still over budget; keep in queue
-            remaining.append(entry)
-        else:
-            pruned.append({"queue_id": qid, "reason": res.get("error", "invalid")})
+        for entry in qdata.get("queue", []):
+            qid = entry.get("queue_id")
+            expires_ms = entry.get("expires_ms")
+            if expires_ms and now_ms > expires_ms:
+                pruned.append({"queue_id": qid, "reason": "expired"})
+                _log_event(cfg, "queue_pruned", queue_id=qid, reason="expired")
+                continue
+            if _is_completed(entry["project"], entry["task_id"]):
+                pruned.append({"queue_id": qid, "reason": "already_completed"})
+                _log_event(cfg, "queue_pruned", queue_id=qid, reason="already_completed")
+                continue
+            rc, res = _spawn_worker_internal(
+                cfg,
+                project=entry["project"],
+                role=entry["role"],
+                parent=entry["parent"],
+                task=entry["task"],
+                task_id=entry["task_id"],
+                profile=entry.get("profile"),
+                allow_override=bool(entry.get("allow_override", False)),
+                enqueue_on_limit=False,
+            )
+            if rc == 0:
+                dispatched.append({"queue_id": qid, "worker": res.get("worker", {}).get("address"), "task_id": entry["task_id"]})
+            elif rc == 2:
+                # Still over budget; keep in queue
+                remaining.append(entry)
+            else:
+                pruned.append({"queue_id": qid, "reason": res.get("error", "invalid")})
 
-    _save_json(QUEUE_FILE, {"queue": remaining})
-    return {"ok": True, "dispatched": dispatched, "pruned": pruned, "remaining": len(remaining)}
+        _save_json(QUEUE_FILE, {"queue": remaining})
+        return {"ok": True, "dispatched": dispatched, "pruned": pruned, "remaining": len(remaining)}
 
 
 def cmd_project_register(args: argparse.Namespace) -> int:
@@ -810,6 +1056,16 @@ def cmd_project_register(args: argparse.Namespace) -> int:
     # Auto-initialize persistent memory & metadata-only discovery (Phase 3.2 & 3.3)
     mem_idx = lib_memory.ensure_project_memory(name, target, profile=profile, run_discovery=True)
     disc = mem_idx.get("discovery") or {}
+    req_dmode = getattr(args, "delegation_mode", None)
+    req_impl = getattr(args, "implementation_provider", None)
+    if req_dmode or req_impl:
+        lib_memory.set_project_delegation_policy(
+            name,
+            target,
+            delegation_mode=req_dmode,
+            implementation_provider=req_impl,
+        )
+    del_pol = lib_memory.get_project_delegation_policy(name, target, cfg)
 
     pdata = _load_json(PROJECTS_FILE, {"projects": {}})
     existing = pdata["projects"].get(name, {})
@@ -820,12 +1076,21 @@ def cmd_project_register(args: argparse.Namespace) -> int:
         "git_root": git_root,
         "space_name": existing.get("space_name") or name,
         "profile": args.profile or existing.get("profile") or profile,
+        "delegation_mode": del_pol["delegation_mode"],
+        "implementation_provider": del_pol["implementation_provider"],
         "pinned": bool(existing.get("pinned", False)),
         "stack": (disc.get("frameworks") or disc.get("languages") or [disc.get("project_type", "unknown")])[:3],
         "registered_ms": existing.get("registered_ms") or int(time.time() * 1000),
     }
     _save_json(PROJECTS_FILE, pdata)
-    _log_event(cfg, "project_registered", project=name, has_git=bool(git_root), profile=pdata["projects"][name]["profile"])
+    _log_event(
+        cfg,
+        "project_registered",
+        project=name,
+        has_git=bool(git_root),
+        profile=pdata["projects"][name]["profile"],
+        delegation_mode=del_pol["delegation_mode"],
+    )
     print(json.dumps({"ok": True, "project": pdata["projects"][name], "discovery": disc}, indent=2))
     return 0
 
@@ -885,6 +1150,7 @@ def cmd_project_continue(args: argparse.Namespace) -> int:
     pending_brief = "; ".join(f"{t['task_id']}:{t['title']}({t['status']})" for t in pending_tasks[:5]) or "none"
     orch_exe = str(Path(__file__).resolve())
     eff_git = lib_memory.get_project_git_policy(args.project, proj_path, cfg.get("git_policy"))
+    del_pol = lib_memory.get_project_delegation_policy(args.project, proj_path, cfg)
     auto_commit_note = (
         f"Sau khi test pass và kiểm tra git diff, nếu có thay đổi code mới thuộc nhiệm vụ thì tự commit local (KHÔNG push) bằng: "
         f"{orch_exe} git commit {args.project} --test-status passed --message \"<conventional commit>\" --files <file1,file2>."
@@ -893,12 +1159,13 @@ def cmd_project_continue(args: argparse.Namespace) -> int:
     )
     prompt = (
         f"Tiếp tục công việc hôm qua cho project {args.project}{stale_note}.\n"
+        f"- Delegation Mode: {del_pol['delegation_mode']} (Impl Provider: {del_pol['implementation_provider']})\n"
         f"- Phiên trước: {last_summary}\n"
         f"- Tiến độ: {progress_summary}\n"
         f"- Quyết định: {decisions_summary}\n"
         f"- Task đang mở: {pending_brief}\n"
         f"Hãy đối chiếu git status và file thực tế trong {proj_path} trước, không làm lại phần đã hoàn thành, "
-        f"không tự git push/merge/deploy, rồi tiếp tục phần còn thiếu. {auto_commit_note} "
+        f"không tự git push/merge/deploy, KHÔNG gọi trực tiếp `codex exec` hay `agy` bằng shell (luôn giao việc qua `{orch_exe} worker start`), rồi tiếp tục phần còn thiếu. {auto_commit_note} "
         f"Cập nhật memory bằng: {orch_exe} memory update {args.project} --last-session \"...\" --progress \"...\""
     )
     send_p = _run_cmd(["hc", "send", "--json", leader["address"], prompt])
@@ -958,6 +1225,39 @@ def cmd_project_set_profile(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_project_set_delegation(args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    pdata = _load_json(PROJECTS_FILE, {"projects": {}})
+    proj = pdata["projects"].get(args.project)
+    if not proj:
+        print(json.dumps({"ok": False, "error": f"Unknown project: {args.project}"}))
+        return 1
+    ppath = Path(proj["path"]).resolve()
+    try:
+        lib_memory.set_project_delegation_policy(
+            args.project,
+            ppath,
+            delegation_mode=args.mode,
+            implementation_provider=getattr(args, "implementation_provider", None),
+        )
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    eff = lib_memory.get_project_delegation_policy(args.project, ppath, cfg)
+    proj["delegation_mode"] = eff["delegation_mode"]
+    proj["implementation_provider"] = eff["implementation_provider"]
+    _save_json(PROJECTS_FILE, pdata)
+    _log_event(
+        cfg,
+        "project_delegation_changed",
+        project=args.project,
+        delegation_mode=eff["delegation_mode"],
+        implementation_provider=eff["implementation_provider"],
+    )
+    print(json.dumps({"ok": True, "project": args.project, **eff}, indent=2))
+    return 0
+
+
 def cmd_project_remove(args: argparse.Namespace) -> int:
     """Removes a project from the registry ONLY. Never deletes source code files."""
     cfg = _load_json(CONFIG_FILE, {})
@@ -1006,11 +1306,35 @@ def cmd_leader_start(args: argparse.Namespace) -> int:
 
     should_focus = not bool(getattr(args, "no_focus", False))
     space_id = _find_existing_space_for_folder(proj_path, proj["space_name"])
+    proj_profile = proj.get("profile") or cfg.get("default_profile", "balanced")
+    del_pol = lib_memory.get_project_delegation_policy(args.project, proj_path, cfg)
+    delegation_mode = del_pol["delegation_mode"]
+    impl_provider = del_pol["implementation_provider"]
+    orch_exe = str(Path(__file__).resolve())
+    bootstrap_prompt = _build_leader_bootstrap_prompt(
+        cfg,
+        project=args.project,
+        proj_path=proj_path,
+        profile=proj_profile,
+        delegation_mode=delegation_mode,
+        impl_provider=impl_provider,
+        orch_bin=orch_exe,
+    )
+    leader_argv, guard_active = _build_leader_argv(
+        cfg,
+        project=args.project,
+        proj_path=proj_path,
+        profile=proj_profile,
+        delegation_mode=delegation_mode,
+        impl_provider=impl_provider,
+        orch_bin=orch_exe,
+        bootstrap_prompt=bootstrap_prompt,
+    )
     if space_id:
-        spec = {"space": space_id, "folder": str(proj_path), "argv": ["agy", "--no-server"], "focus": should_focus}
+        spec = {"space": space_id, "folder": str(proj_path), "argv": leader_argv, "focus": should_focus}
         proc = _run_cmd(["herdr-app", "do", "tab.new", json.dumps(spec)])
     else:
-        spec = {"name": proj["space_name"], "folder": str(proj_path), "argv": ["agy", "--no-server"], "focus": should_focus}
+        spec = {"name": proj["space_name"], "folder": str(proj_path), "argv": leader_argv, "focus": should_focus}
         proc = _run_cmd(["herdr-app", "do", "space.new", json.dumps(spec)])
 
     if proc.returncode != 0:
@@ -1020,11 +1344,44 @@ def cmd_leader_start(args: argparse.Namespace) -> int:
     created = json.loads(proc.stdout)
     term_id = created.get("terminal")
     if term_id:
-        _run_cmd(["hc", "label", term_id, "herdr.orch.managed=1", "herdr.orch.role=leader", f"herdr.orch.project={args.project}", f"herdr.orch.worktree={proj_path}"])
+        _run_cmd([
+            "hc", "label", term_id,
+            "herdr.orch.managed=1",
+            "herdr.orch.role=leader",
+            "herdr.orch.provider=antigravity",
+            f"herdr.orch.project={args.project}",
+            f"herdr.orch.space={proj['space_name']}",
+            f"herdr.orch.profile={proj_profile}",
+            f"herdr.orch.delegation_mode={delegation_mode}",
+            f"herdr.orch.worktree={proj_path}",
+        ])
         if should_focus:
             _run_cmd(["herdr-app", "do", "agent.focus", json.dumps({"terminal": term_id})])
-    _log_event(cfg, "leader_started", project=args.project, terminal=term_id, reused_space=bool(space_id))
-    print(json.dumps({"ok": True, "reused": False, "reused_space": bool(space_id), "space_id": space_id or created.get("space"), "focused": should_focus, "leader": term_id, "project": args.project, "worktree": str(proj_path), "herdr": created}, indent=2))
+    _log_event(
+        cfg,
+        "leader_started",
+        project=args.project,
+        terminal=term_id,
+        reused_space=bool(space_id),
+        delegation_mode=delegation_mode,
+        guard_active=guard_active,
+    )
+    print(json.dumps({
+        "ok": True,
+        "reused": False,
+        "reused_space": bool(space_id),
+        "space_id": space_id or created.get("space"),
+        "focused": should_focus,
+        "leader": term_id,
+        "project": args.project,
+        "worktree": str(proj_path),
+        "profile": proj_profile,
+        "delegation_mode": delegation_mode,
+        "implementation_provider": impl_provider,
+        "policy_injected": True,
+        "guard_active": guard_active,
+        "herdr": created,
+    }, indent=2))
     return 0
 
 
@@ -1037,12 +1394,13 @@ def cmd_worker_start(args: argparse.Namespace) -> int:
         cfg,
         project=args.project,
         role=args.role,
-        parent=args.parent,
+        parent=getattr(args, "parent", None),
         task=args.task,
         task_id=task_id,
         profile=args.profile or proj_profile,
         provider=getattr(args, "provider", None),
         allow_override=bool(args.allow_project_worker_override),
+        allow_delegation_override=bool(getattr(args, "allow_delegation_override", False)),
         name=args.name,
         enqueue_on_limit=True,
     )
@@ -1097,9 +1455,8 @@ def cmd_worker_release(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_sync(_args: argparse.Namespace) -> int:
+def _sync_internal(cfg: dict[str, Any]) -> dict[str, Any]:
     """Reconciles manually closed / crashed workers without marking them accepted, then dispatches valid queue items."""
-    cfg = _load_json(CONFIG_FILE, {})
     proc = _run_cmd(["hc", "ls", "--all", "--json"])
     unaccepted_exits: list[dict[str, Any]] = []
     if proc.returncode == 0:
@@ -1132,7 +1489,15 @@ def cmd_sync(_args: argparse.Namespace) -> int:
     if unaccepted_exits:
         _log_event(cfg, "sync_unaccepted_exits", count=len(unaccepted_exits))
     dispatch = _dispatch_queue_internal(cfg)
-    print(json.dumps({"ok": True, "unaccepted_exits": unaccepted_exits, "queue_dispatch": dispatch}, indent=2))
+    return {"ok": True, "unaccepted_exits": unaccepted_exits, "queue_dispatch": dispatch}
+
+
+def cmd_sync(_args: argparse.Namespace) -> int:
+    cfg = _load_json(CONFIG_FILE, {})
+    res = _sync_internal(cfg)
+    if res.get("queue_dispatch", {}).get("remaining", 0) > 0:
+        _ensure_queue_watcher(cfg)
+    print(json.dumps(res, indent=2))
     return 0
 
 
@@ -1140,6 +1505,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
     cfg = _load_json(CONFIG_FILE, {})
     pdata = _load_json(PROJECTS_FILE, {"projects": {}})
     qdata = _load_json(QUEUE_FILE, {"queue": []})
+    if qdata.get("queue"):
+        _ensure_queue_watcher(cfg)
     live_terms = _hc_live_terminals()
     live_agents = [t for t in live_terms if _is_active_agent(t)]
     mem = _read_memory_info()
@@ -1169,6 +1536,10 @@ def cmd_status(_args: argparse.Namespace) -> int:
                 "classification": cls,
                 "managed": labels.get("herdr.orch.managed") == "1",
                 "role": labels.get("herdr.orch.role"),
+                "provider": labels.get("herdr.orch.provider"),
+                "profile": labels.get("herdr.orch.profile"),
+                "delegation_mode": labels.get("herdr.orch.delegation_mode"),
+                "space": labels.get("herdr.orch.space"),
                 "project": labels.get("herdr.orch.project"),
                 "task_id": labels.get("herdr.orch.task_id"),
                 "mcp_verified": addr in mcp_ok,
@@ -1185,6 +1556,9 @@ def cmd_status(_args: argparse.Namespace) -> int:
         item = dict(p)
         if pp.is_dir():
             item["git_policy"] = lib_memory.get_project_git_policy(p["name"], pp, cfg.get("git_policy"))
+            del_pol = lib_memory.get_project_delegation_policy(p["name"], pp, cfg)
+            item["delegation_mode"] = del_pol["delegation_mode"]
+            item["implementation_provider"] = del_pol["implementation_provider"]
             pid = lib_memory.stable_project_id(pp)
             idx, _ = lib_storage.safe_load_json(lib_memory.project_memory_dir(pid) / "memory-index.json", {})
             item["last_commit"] = idx.get("last_commit")
@@ -1195,6 +1569,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
             {
                 "ok": True,
                 "default_profile": cfg.get("default_profile", "balanced"),
+                "default_delegation_mode": cfg.get("default_delegation_mode", "auto"),
+                "default_implementation_provider": (cfg.get("defaults") or {}).get("implementation_provider", "auto"),
                 "git_policy": cfg.get("git_policy", lib_git.DEFAULT_GIT_POLICY),
                 "limits": cfg.get("limits", {}),
                 "memory_guard": guard,
@@ -1217,29 +1593,142 @@ def cmd_status(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_queue_watch(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Singleton event-driven watcher using `hc events` (zero polling); exits race-free when queue is empty."""
+    wlock = QUEUE_FILE.with_suffix(".watcher.lock")
+    wlock.parent.mkdir(parents=True, exist_ok=True)
+    fh = wlock.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return {"ok": True, "status": "already_running"}
+
+    dispatched_total = 0
+    reconnects = 0
+    max_reconnects = int(os.environ.get("AGENTDECK_WATCHER_MAX_RECONNECTS", "5"))
+    hc_bin = _resolve_bin("hc")
+    ev_proc: subprocess.Popen[str] | None = None
+    lock_released = False
+
+    def _close_ev() -> None:
+        nonlocal ev_proc
+        if ev_proc is not None:
+            if ev_proc.poll() is None:
+                try:
+                    ev_proc.terminate()
+                    ev_proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        ev_proc.kill()
+                    except Exception:
+                        pass
+            if ev_proc.stdout is not None:
+                try:
+                    ev_proc.stdout.close()
+                except Exception:
+                    pass
+            ev_proc = None
+
+    try:
+        ttl_cap = int(cfg.get("queue", {}).get("ttl_seconds", 600)) + 30
+        deadline = time.time() + max(ttl_cap, 30)
+        while time.time() < deadline:
+            # Atomic empty-check + watcher lock handoff: prevents TOCTOU race if a task is enqueued
+            # at the exact moment the watcher prepares to exit.
+            with _queue_lock():
+                qdata = _load_json(QUEUE_FILE, {"queue": []})
+                if not qdata.get("queue"):
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    lock_released = True
+                    break
+
+            if ev_proc is None or ev_proc.poll() is not None:
+                _close_ev()
+                try:
+                    ev_proc = subprocess.Popen(
+                        [hc_bin, "events", "--json", "--label", "herdr.orch.managed=1"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        bufsize=1,
+                    )
+                except OSError:
+                    reconnects += 1
+                    if reconnects > max_reconnects:
+                        _log_event(cfg, "queue_watcher_disconnected", reason="spawn_failed", reconnects=reconnects)
+                        break
+                    time.sleep(min(0.5 * reconnects, 3.0))
+                    continue
+
+            assert ev_proc.stdout is not None
+            ready, _, _ = select.select([ev_proc.stdout], [], [], 15.0)
+            if ready:
+                line = ev_proc.stdout.readline()
+                if not line:
+                    # Event stream disconnected: reconcile once, then reconnect with bounded backoff if queue remains
+                    _close_ev()
+                    res = _sync_internal(cfg)
+                    dispatched_total += len(res.get("queue_dispatch", {}).get("dispatched", []))
+                    if res.get("queue_dispatch", {}).get("remaining", 0) == 0:
+                        continue
+                    reconnects += 1
+                    if reconnects > max_reconnects:
+                        _log_event(cfg, "queue_watcher_disconnected", reason="eof_limit", reconnects=reconnects)
+                        break
+                    time.sleep(min(0.5 * reconnects, 3.0))
+                    continue
+                reconnects = 0
+                low = line.lower()
+                if any(tok in low for tok in ("finished", "killed", "removed", "exited", "exit_code", "died")):
+                    res = _sync_internal(cfg)
+                    dispatched_total += len(res.get("queue_dispatch", {}).get("dispatched", []))
+            else:
+                res = _sync_internal(cfg)
+                dispatched_total += len(res.get("queue_dispatch", {}).get("dispatched", []))
+        _log_event(cfg, "queue_watcher_stopped", dispatched=dispatched_total, reconnects=reconnects)
+        return {"ok": True, "status": "stopped", "dispatched": dispatched_total, "reconnects": reconnects}
+    finally:
+        _close_ev()
+        try:
+            if not lock_released:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
 def cmd_queue(args: argparse.Namespace) -> int:
     cfg = _load_json(CONFIG_FILE, {})
-    qdata = _load_json(QUEUE_FILE, {"queue": []})
     if args.action == "list":
+        qdata = _load_json(QUEUE_FILE, {"queue": []})
+        if qdata.get("queue"):
+            _ensure_queue_watcher(cfg)
         print(json.dumps({"ok": True, "queue": qdata["queue"]}, indent=2))
         return 0
     if args.action == "cancel":
         if not args.queue_id:
             print(json.dumps({"ok": False, "error": "Missing --id <queue_id>"}))
             return 1
-        before = len(qdata["queue"])
-        qdata["queue"] = [q for q in qdata["queue"] if q.get("queue_id") != args.queue_id]
-        _save_json(QUEUE_FILE, qdata)
-        removed = before - len(qdata["queue"])
+        with _queue_lock():
+            qdata = _load_json(QUEUE_FILE, {"queue": []})
+            before = len(qdata["queue"])
+            qdata["queue"] = [q for q in qdata["queue"] if q.get("queue_id") != args.queue_id]
+            _save_json(QUEUE_FILE, qdata)
+            removed = before - len(qdata["queue"])
         _log_event(cfg, "queue_cancelled", queue_id=args.queue_id, removed=removed)
         print(json.dumps({"ok": removed > 0, "cancelled": args.queue_id, "removed": removed}))
         return 0 if removed > 0 else 1
     if args.action == "dispatch":
         print(json.dumps(_dispatch_queue_internal(cfg), indent=2))
         return 0
+    if args.action == "watch":
+        print(json.dumps(_run_queue_watch(cfg), indent=2))
+        return 0
     if args.action == "clear":
-        count = len(qdata["queue"])
-        _save_json(QUEUE_FILE, {"queue": []})
+        with _queue_lock():
+            qdata = _load_json(QUEUE_FILE, {"queue": []})
+            count = len(qdata["queue"])
+            _save_json(QUEUE_FILE, {"queue": []})
         print(json.dumps({"ok": True, "cleared": count}))
         return 0
     return 1
@@ -1263,7 +1752,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": k.stderr.strip()}))
         return 1
     _log_event(cfg, "worker_stopped", terminal=args.terminal)
-    print(json.dumps({"ok": True, "stopped": args.terminal, "history_preserved": True}))
+    dispatch_res = _dispatch_queue_internal(cfg) if rec.get("parent") is not None else {"dispatched": [], "pruned": [], "remaining": 0}
+    print(json.dumps({"ok": True, "stopped": args.terminal, "history_preserved": True, "queue_dispatch": dispatch_res}))
     return 0
 
 
@@ -1450,6 +1940,9 @@ def _ensure_and_dispatch_to_leader(
     baseline = lib_git.capture_git_baseline(proj_path)
     lib_storage.atomic_write_json(lib_memory.project_memory_dir(pid) / "git-baseline.json", baseline)
     eff_git = lib_memory.get_project_git_policy(project, proj_path, cfg.get("git_policy"))
+    del_pol = lib_memory.get_project_delegation_policy(project, proj_path, cfg)
+    dmode = del_pol["delegation_mode"]
+    impl_prov = del_pol["implementation_provider"]
 
     commit_step = (
         f"4. Auto Local Commit (chỉ Leader, KHÔNG push, KHÔNG git add .): khi test PASS, git diff sạch, không chứa secret và không phải task chỉ giải thích/review, chạy:\n"
@@ -1459,16 +1952,18 @@ def _ensure_and_dispatch_to_leader(
     )
     prompt = (
         f"[HERDR_TASK id={task_rec['task_id']} project={project} profile={profile} "
+        f"delegation_mode={dmode} impl_provider={impl_prov} "
         f"suggested_role={task_rec['assigned_role']} complexity={task_rec['complexity']} "
         f"review={'yes' if want_review else 'no'} test={'yes' if want_test else 'no'} "
         f"auto_commit={'on' if eff_git.get('auto_commit', True) else 'off'} auto_push=off]\n"
         f"Yêu cầu: {task_rec['description']}\n\n"
         f"Hướng dẫn điều phối Autonomous Leader (bạn là {leader_addr} tại {proj_path}):\n"
-        f"1. Đọc Project Memory nếu cần, phân tích yêu cầu, quyết định tự làm hay tạo Worker theo profile '{profile}' (mặc định Balanced, sửa lỗi tối đa 2 vòng).\n"
-        f"2. Nếu cần Worker, gọi:\n"
-        f"   {orch_exe} worker start {project} --role <backend-developer|frontend-developer|code-reviewer|tester|codex-worker|codex-reviewer> --parent {leader_addr} --task-id {task_rec['task_id']}-w1 --profile {profile} --task \"<mô tả ngắn gọn, phạm vi file rõ>\"\n"
-        f"   Worker KHÔNG được tự commit/push và sẽ tự báo cáo qua MCP (report_to_parent).\n"
-        f"3. Sau khi nhận báo cáo MCP, kiểm tra git diff và bằng chứng chạy test thực tế. Không chấp nhận hoàn thành giả.\n"
+        f"1. Tuân thủ Delegation Mode '{dmode}' (auto/leader-only/delegate-first/review-only) và profile '{profile}' (sửa lỗi tối đa 2 vòng). "
+        f"TUYỆT ĐỐI KHÔNG tự chạy `codex exec`, `agy` nền hay subprocess ngoài orchestrator.\n"
+        f"2. Khi cần giao việc cho Worker (hoặc người dùng yêu cầu gọi Codex / agent khác), BẮT BUỘC gọi:\n"
+        f"   {orch_exe} worker start {project} --role <backend-developer|frontend-developer|code-reviewer|tester|codex-worker|codex-reviewer> --provider <codex|antigravity> --parent {leader_addr} --task-id {task_rec['task_id']}-w1 --profile {profile} --task \"<mô tả ngắn gọn, phạm vi file rõ>\"\n"
+        f"   Nếu orchestrator trả về lỗi/queue/profile từ chối, báo rõ nguyên nhân cho người dùng và KHÔNG fallback sang `codex exec`. Worker KHÔNG được tự commit/push và sẽ tự báo cáo qua MCP (report_to_parent).\n"
+        f"3. Sau khi nhận báo cáo MCP, kiểm tra git diff và bằng chứng chạy test thực tế. Nếu cần sửa lại, gửi yêu cầu qua `hc send <worker_addr> \"...\"`. Không chấp nhận hoàn thành giả.\n"
         f"{commit_step}"
         f"5. Nghiệm thu xong: giải phóng Worker bằng `{orch_exe} worker release <worker_addr> --accepted`, "
         f"cập nhật task bằng `{orch_exe} task update --task-id {task_rec['task_id']} --status completed --test-status passed --summary \"<tóm tắt>\"`, "
@@ -1573,6 +2068,16 @@ def cmd_settings(args: argparse.Namespace) -> int:
         if args.default_profile:
             _resolve_profile(cfg, args.default_profile)
             cfg["default_profile"] = args.default_profile
+        if getattr(args, "default_delegation_mode", None):
+            if args.default_delegation_mode not in lib_memory.DELEGATION_MODES:
+                print(json.dumps({"ok": False, "error": f"Unknown delegation mode: {args.default_delegation_mode}"}))
+                return 1
+            cfg["default_delegation_mode"] = args.default_delegation_mode
+        if getattr(args, "implementation_provider", None):
+            if args.implementation_provider not in lib_memory.IMPL_PROVIDERS:
+                print(json.dumps({"ok": False, "error": f"Unknown implementation provider: {args.implementation_provider}"}))
+                return 1
+            cfg.setdefault("defaults", {})["implementation_provider"] = args.implementation_provider
         if args.max_active_agents is not None:
             if not (1 <= args.max_active_agents <= 8):
                 print(json.dumps({"ok": False, "error": "max_active_agents must be between 1 and 8"}))
@@ -1704,6 +2209,8 @@ def main() -> int:
     p_reg.add_argument("path")
     p_reg.add_argument("--name")
     p_reg.add_argument("--profile", choices=["eco", "balanced", "performance", "deep-review"])
+    p_reg.add_argument("--delegation-mode", choices=["auto", "leader-only", "delegate-first", "review-only"])
+    p_reg.add_argument("--implementation-provider", choices=["auto", "codex", "antigravity"])
     p_reg.set_defaults(func=cmd_project_register)
     p_pls = sp_proj.add_parser("list")
     p_pls.set_defaults(func=cmd_project_list)
@@ -1711,6 +2218,11 @@ def main() -> int:
     p_pset.add_argument("project")
     p_pset.add_argument("profile", choices=["eco", "balanced", "performance", "deep-review"])
     p_pset.set_defaults(func=cmd_project_set_profile)
+    p_pdel = sp_proj.add_parser("set-delegation")
+    p_pdel.add_argument("project")
+    p_pdel.add_argument("mode", choices=["auto", "leader-only", "delegate-first", "review-only"])
+    p_pdel.add_argument("--implementation-provider", choices=["auto", "codex", "antigravity"])
+    p_pdel.set_defaults(func=cmd_project_set_delegation)
     p_prm = sp_proj.add_parser("remove")
     p_prm.add_argument("project")
     p_prm.set_defaults(func=cmd_project_remove)
@@ -1796,6 +2308,8 @@ def main() -> int:
     p_set = sub.add_parser("settings")
     p_set.add_argument("action", choices=["show", "set"])
     p_set.add_argument("--default-profile")
+    p_set.add_argument("--default-delegation-mode", choices=["auto", "leader-only", "delegate-first", "review-only"])
+    p_set.add_argument("--implementation-provider", choices=["auto", "codex", "antigravity"])
     p_set.add_argument("--max-active-agents", type=int)
     p_set.add_argument("--max-active-projects", type=int)
     p_set.add_argument("--max-retry-rounds", type=int)
@@ -1824,12 +2338,13 @@ def main() -> int:
         ],
     )
     p_wstart.add_argument("--provider", choices=["codex", "antigravity"])
-    p_wstart.add_argument("--parent", required=True)
+    p_wstart.add_argument("--parent", default="auto")
     p_wstart.add_argument("--task", required=True)
     p_wstart.add_argument("--task-id")
     p_wstart.add_argument("--name")
     p_wstart.add_argument("--profile", choices=["eco", "balanced", "performance", "deep-review"])
     p_wstart.add_argument("--allow-project-worker-override", action="store_true")
+    p_wstart.add_argument("--allow-delegation-override", action="store_true")
     p_wstart.set_defaults(func=cmd_worker_start)
 
     p_wrel = sp_wrk.add_parser("release")
@@ -1845,7 +2360,7 @@ def main() -> int:
     p_sync.set_defaults(func=cmd_sync)
 
     p_q = sub.add_parser("queue")
-    p_q.add_argument("action", choices=["list", "cancel", "dispatch", "clear"])
+    p_q.add_argument("action", choices=["list", "cancel", "dispatch", "watch", "clear"])
     p_q.add_argument("--id", dest="queue_id")
     p_q.set_defaults(func=cmd_queue)
 

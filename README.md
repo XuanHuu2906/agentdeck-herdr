@@ -36,6 +36,7 @@ AgentDeck turns [Herdr Desktop](https://herdr.dev) and `herdr-core` into a struc
 - **Persistent Project Memory:** Stored outside project repositories (never dirties `git status`), with atomic writes, corruption recovery, secret redaction, and Git staleness detection.
 - **Task Graph & Controlled Self-Correction:** Dependency cycle detection, file-overlap guards, Definition-of-Done verification, and capped retries (`max_retry_rounds = 2`).
 - **Four Execution Profiles:** `eco`, `balanced` (default), `performance`, and `deep-review`.
+- **Per-Project Delegation Modes & Managed Delegation Guardrails:** `auto` (public default), `leader-only`, `delegate-first`, and `review-only` (independent of Execution Profile), paired with automatic Leader bootstrap policy injection, post-spawn `herdr-core` verification, and a session-only Leader CLI guard that blocks direct `codex` / `agy` shell bypasses without modifying global configs or repository `AGENTS.md`.
 - **Opt-In Auto Local Commit (Manual Push):** Pre-task Git baseline tracking, `git commit --only` to preserve user staged changes, secret scanning, and Conventional Commits validation.
 - **Agent Board, Task Board, Queue & Activity Timeline:** Clear separation between live agent sessions and tracked work items.
 
@@ -99,7 +100,7 @@ Users bring their own AI CLI accounts. AgentDeck never stores API keys or creden
 
 You can use **only Antigravity**, **only Codex**, or **both together** (e.g., Antigravity Leader + Codex Backend/Reviewer Workers).
 
-## Execution Profiles
+## Execution Profiles & Delegation Modes
 
 | Profile | Max Workers / Project | Purpose |
 | :--- | :---: | :--- |
@@ -107,6 +108,20 @@ You can use **only Antigravity**, **only Codex**, or **both together** (e.g., An
 | `balanced` (default) | 1 | Leader delegates at most 1 Worker when genuinely useful |
 | `performance` | 2 | Up to 2 independent parallel Workers |
 | `deep-review` | 2 (3 with explicit override) | Intensive multi-agent review within global caps |
+
+Each project also stores an independent **Delegation Mode** (still bounded by Execution Profile and resource limits):
+
+| Delegation Mode | Behavior |
+| :--- | :--- |
+| `auto` (public default) | Leader decides whether to execute directly or spawn managed Workers |
+| `leader-only` | Leader handles all work directly; orchestrator rejects Worker spawns (exit 3) unless explicitly overridden |
+| `delegate-first` | Leader plans, delegates implementation to managed Workers (using `implementation_provider`), then reviews and tests |
+| `review-only` | Leader coordinates, reviews, and tests only; all source code changes go to managed Workers |
+
+### Prompt Guidance vs Technical Enforcement
+
+- **Technically enforced:** Execution Profile slot caps (`eco` rejects Workers, `balanced` caps at 1, `performance` caps at 2, excess tasks queue), event-driven automatic Queue sync (`queue watch` subscribing to `hc events`, serialized by `fcntl.flock` to prevent duplicate dispatch, self-terminating when empty), `leader-only` rejection in `worker start`, post-spawn `hc get` verification, `task create --scope` file-overlap check against `running` tasks, Linux `/proc` MCP parent routing, and a session-only `PATH` guard shim inside Leader sessions that blocks direct `codex`/`agy` shell invocations (exit 126) without touching global configs or user repositories.
+- **Prompt-guided:** Natural-language delegation recognition, `delegate-first` / `review-only` workflow discipline (preventing the Leader from using its own file-edit tools in `review-only` mode), runtime filesystem isolation between parallel Workers in the same worktree (separate `git worktree` per Worker is required for OS-level file isolation), and avoiding direct absolute-path CLI bypasses (an explicit absolute path such as `/path/to/codex` can bypass a `PATH` shim).
 
 ## Agent Roles
 
@@ -132,7 +147,10 @@ See [SECURITY.md](SECURITY.md) and [docs/security.md](docs/security.md).
 
 ```bash
 # Register a project and inspect detected stack
-agentdeck project register ~/projects/atlas-api --profile balanced
+agentdeck project register ~/projects/atlas-api --profile balanced --delegation-mode auto
+
+# Change per-project Delegation Mode & default implementation provider
+agentdeck project set-delegation atlas-api delegate-first --implementation-provider codex
 
 # Start or reuse Leader and dispatch a task
 agentdeck task create --dispatch --project atlas-api \

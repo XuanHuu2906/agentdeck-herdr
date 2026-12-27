@@ -198,6 +198,9 @@ mv "${DATA_DIR}/orchestrator.new" "${DATA_DIR}/orchestrator"
 mv "${DATA_DIR}/mcp.new" "${DATA_DIR}/mcp"
 printf "%s\n" "$VERSION" > "${DATA_DIR}/VERSION"
 chmod +x "${DATA_DIR}/orchestrator/launchers/agentdeck-orch"
+if [[ -d "${DATA_DIR}/orchestrator/launchers/leader-guard" ]]; then
+  chmod +x "${DATA_DIR}/orchestrator/launchers/leader-guard/"*
+fi
 
 # Initialize default config ONLY if user does not already have one (idempotent!)
 if [[ ! -f "${CONFIG_DIR}/config.json" ]]; then

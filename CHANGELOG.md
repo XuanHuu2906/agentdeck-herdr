@@ -21,5 +21,13 @@ Initial public beta release of **AgentDeck** (`agentdeck-herdr`) for Linux
 - **Safe Git Policy:** Opt-in Auto Local Commit (Manual Push) with pre-task
   baseline tracking, staged-change preservation, secret scanning, and
   Conventional Commits enforcement.
+- **Managed Delegation & Persistent Leader Policy:** Automatic Leader bootstrap
+  policy injection (`templates/leader-bootstrap.md`), session-only Leader CLI
+  guard shims (`leader-guard/codex`, `leader-guard/agy`), per-project
+  **Delegation Mode** (`auto`, `leader-only`, `delegate-first`, `review-only`)
+  and **Implementation Provider** (`auto`, `codex`, `antigravity`) in CLI and
+  Project Settings UI, post-spawn `herdr-core` Worker verification, and
+  event-driven singleton Queue auto-sync (`queue watch` over `hc events` with
+  `fcntl.flock` serialization to prevent duplicate dispatch).
 - **Lifecycle Tooling:** `install.sh`, `uninstall.sh`, `update.sh`, `doctor.sh`,
   `scripts/build-release.sh`, and GitHub Actions CI workflows.

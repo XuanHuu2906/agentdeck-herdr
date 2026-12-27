@@ -82,6 +82,19 @@ const PROFILES = [
   { key: "deep-review", label: "Deep Review", short: "Deep", desc: "Tối đa 4 Agent (khi yêu cầu rõ; tuân thủ trần hệ thống)." },
 ];
 
+const DELEGATION_MODES = [
+  { key: "auto", label: "Auto", desc: "Leader tự quyết định khi nào cần Worker." },
+  { key: "leader-only", label: "Leader Only", desc: "Leader tự thực hiện toàn bộ, chặn Worker." },
+  { key: "delegate-first", label: "Delegate First", desc: "Ưu tiên Worker code; Leader lập kế hoạch, review & nghiệm thu." },
+  { key: "review-only", label: "Review Only", desc: "Leader chỉ điều phối/review/test; mọi thay đổi code giao Worker." },
+];
+
+const IMPL_PROVIDERS = [
+  { key: "auto", label: "Auto" },
+  { key: "codex", label: "Codex" },
+  { key: "antigravity", label: "Antigravity" },
+];
+
 const ROLE_CHOICES = [
   "auto", "leader", "architect", "backend-developer", "frontend-developer",
   "ml-engineer", "code-reviewer", "tester", "devops-engineer",
@@ -235,6 +248,8 @@ function collectLiveAgents(orch) {
       tabName: a.tab_name,
       focused: Boolean(a.focused),
       isSubAgent: false,
+      role: o?.role ?? term?.labels?.["herdr.orch.role"] ?? null,
+      provider: o?.provider ?? term?.labels?.["herdr.orch.provider"] ?? a.program?.name ?? a.app ?? null,
       managed: Boolean(o?.managed || term?.labels?.["herdr.orch.managed"] === "1"),
       mcpVerified: Boolean(o?.mcp_verified),
       taskId: o?.task_id ?? term?.labels?.["herdr.orch.task_id"] ?? null,
@@ -274,6 +289,8 @@ function collectLiveAgents(orch) {
       tabName: t.parent ? `sub of ${t.parent}` : "background",
       focused: focused()?.terminal === t.address,
       isSubAgent: true,
+      role: o?.role ?? t.labels?.["herdr.orch.role"] ?? null,
+      provider: o?.provider ?? t.labels?.["herdr.orch.provider"] ?? t.program?.name ?? t.report?.app ?? null,
       managed: Boolean(o?.managed || t.labels?.["herdr.orch.managed"] === "1"),
       mcpVerified: Boolean(o?.mcp_verified),
       taskId: o?.task_id ?? t.labels?.["herdr.orch.task_id"] ?? null,
@@ -328,6 +345,8 @@ export default class AgentDeckLiquidGlass extends View {
       const proj = (orch?.projects ?? []).find((x) => x.name === rp?.projectName);
       const gp = proj?.git_policy ?? orch?.git_policy ?? {};
       this.psProfile = proj?.profile ?? rp?.profile ?? "balanced";
+      this.psDelegationMode = proj?.delegation_mode ?? orch?.default_delegation_mode ?? "auto";
+      this.psImplProvider = proj?.implementation_provider ?? orch?.default_implementation_provider ?? "auto";
       this.psAutoCommit = Boolean(gp.auto_commit ?? false);
       this.psAutoPush = Boolean(gp.auto_push ?? false);
       this.psConvention = gp.commit_convention ?? "conventional";
@@ -1796,7 +1815,7 @@ export default class AgentDeckLiquidGlass extends View {
       .child(item("v4-pm-foc", "Focus Leader", () => { closeOverlay(p.overlay); const l = (getOrchStatus()?.agents ?? []).find((a) => !a.parent && a.role === "leader" && a.project === p.projectName); if (l) run("agent.focus", { terminal: l.address }); else notify({ title: "No Active Leader", body: `No managed Leader running for ${p.projectName}.`, level: "info" }); }))
       .child(item("v4-pm-cont", "Continue Last Session", (_e, cx) => { closeOverlay(p.overlay); cx.spawn(async () => { const r = await runOrch(["project", "continue", p.projectName]); notify({ title: r.data?.ok ? "Session Continued" : "Cannot Continue", body: r.data?.ok ? `Sent memory to ${r.data.leader}` : r.data?.error || r.stderr, level: r.data?.ok ? "success" : "warning" }); }); }))
       .child(item("v4-pm-mem", "Project Memory", (_e, cx) => { closeOverlay(p.overlay); setShared("lg4.view", "memory"); cx.spawn(async (cx) => { await refreshProjectMemory(p.projectName); cx.notify(); }); }))
-      .child(item("v4-pm-set", "Project Settings", () => { closeOverlay(p.overlay); openOverlay({ mod: "agentdeck-liquid-glass", kind: "dialog", width: 470, height: 360, props: { role: "project-settings-dialog", projectName: p.projectName, profile: p.profile } }); }))
+      .child(item("v4-pm-set", "Project Settings", () => { closeOverlay(p.overlay); openOverlay({ mod: "agentdeck-liquid-glass", kind: "dialog", width: 500, height: 450, props: { role: "project-settings-dialog", projectName: p.projectName, profile: p.profile } }); }))
       .child(item("v4-pm-prof", "Change Profile", () => { closeOverlay(p.overlay); openOverlay({ mod: "agentdeck-liquid-glass", kind: "popup", width: 280, height: 236, props: { role: "profile-menu", project: p.projectName, current: p.profile } }); }))
       .child(item("v4-pm-pin", p.pinned ? "Unpin Project" : "Pin Project", (_e, cx) => { closeOverlay(p.overlay); cx.spawn(async () => { const args = ["project", "pin", p.projectName]; if (p.pinned) args.push("--unpin"); await runOrch(args); await refreshOrchStatus(); }); }))
       .child(item("v4-pm-term", "Open Terminal", () => { closeOverlay(p.overlay); run("tab.new", { space: p.spaceId ?? undefined, folder: p.projectPath || undefined }); }))
@@ -1944,6 +1963,27 @@ export default class AgentDeckLiquidGlass extends View {
             )
           )
       )
+      .child(
+        v_flex().gap(4)
+          .child(div().text_size(11).text_color(G.muted).child("Delegation Mode:"))
+          .child(
+            h_flex().gap(5).flex_wrap()
+              .children(
+                DELEGATION_MODES.map((dm) =>
+                  h_flex().id(`v4-ps-dm-${dm.key}`).px(9).py(3).rounded(999).cursor_pointer().bg(this.psDelegationMode === dm.key ? G.violetSoft : G.glass).border(1).border_color(this.psDelegationMode === dm.key ? G.accentBorder : G.border).on_click((_e, cx) => { this.psDelegationMode = dm.key; cx.notify(); }).child(div().text_size(10.5).text_color(this.psDelegationMode === dm.key ? G.violet : G.secondary).child(dm.label))
+                )
+              )
+          )
+      )
+      .child(
+        h_flex().gap(5).items_center()
+          .child(div().text_size(11).text_color(G.muted).child("Impl Provider:"))
+          .children(
+            IMPL_PROVIDERS.map((ip) =>
+              h_flex().id(`v4-ps-ip-${ip.key}`).px(9).py(3).rounded(999).cursor_pointer().bg(this.psImplProvider === ip.key ? G.accentSoft : G.glass).border(1).border_color(this.psImplProvider === ip.key ? G.accentBorder : G.border).on_click((_e, cx) => { this.psImplProvider = ip.key; cx.notify(); }).child(div().text_size(10.5).text_color(this.psImplProvider === ip.key ? G.accent : G.secondary).child(ip.label))
+            )
+          )
+      )
       .child(toggleRow("v4-ps-ac", "Auto Local Commit", "Leader tự commit local thay đổi thuộc task (mặc định OFF)", this.psAutoCommit, (_e, cx) => { this.psAutoCommit = !this.psAutoCommit; cx.notify(); }))
       .child(toggleRow("v4-ps-ap", "Auto Push", "Luôn OFF trừ khi bạn chủ động bật (Manual Push)", this.psAutoPush, (_e, cx) => { this.psAutoPush = !this.psAutoPush; cx.notify(); }, true))
       .child(toggleRow("v4-ps-rc", "Review Before Commit", "Bắt buộc kiểm tra Git diff trước khi commit", this.psReviewBeforeCommit, (_e, cx) => { this.psReviewBeforeCommit = !this.psReviewBeforeCommit; cx.notify(); }))
@@ -1968,6 +2008,10 @@ export default class AgentDeckLiquidGlass extends View {
             h_flex().id("v4-ps-s").h(30).px(16).items_center().rounded(999).cursor_pointer().bg("#60a5fa44").border(1).border_color(G.accentBorder).on_click((_e, cx) => {
               cx.spawn(async () => {
                 await runOrch(["project", "set-profile", p.projectName, this.psProfile]);
+                await runOrch([
+                  "project", "set-delegation", p.projectName, this.psDelegationMode,
+                  "--implementation-provider", this.psImplProvider,
+                ]);
                 const res = await runOrch([
                   "project", "set-git-policy", p.projectName,
                   "--auto-commit", String(this.psAutoCommit),
@@ -1978,7 +2022,7 @@ export default class AgentDeckLiquidGlass extends View {
                 ]);
                 await refreshOrchStatus();
                 closeOverlay(p.overlay);
-                notify({ title: res.data?.ok ? "Project Settings Saved" : "Save Failed", body: res.data?.ok ? `${p.projectName}: auto_commit=${this.psAutoCommit ? "ON" : "OFF"}, auto_push=${this.psAutoPush ? "ON" : "OFF"}` : res.data?.error || res.stderr, level: res.data?.ok ? "success" : "error" });
+                notify({ title: res.data?.ok ? "Project Settings Saved" : "Save Failed", body: res.data?.ok ? `${p.projectName}: delegation=${this.psDelegationMode}, impl=${this.psImplProvider}, auto_commit=${this.psAutoCommit ? "ON" : "OFF"}` : res.data?.error || res.stderr, level: res.data?.ok ? "success" : "error" });
               });
             }).child(div().text_size(11.5).font_semibold().text_color(G.ink).child("Save"))
           )

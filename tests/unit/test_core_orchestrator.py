@@ -34,7 +34,7 @@ class TestAgentDeckCoreUnit(unittest.TestCase):
                 "devDependencies": {"typescript": "^5.0.0"},
                 "scripts": {"test": "vitest"},
             }))
-            (root / ".env").write_text("API_KEY=sk-synthetic1234567890abcdef")
+            (root / ".env").write_text("API_KEY=" + "sk-" + "synthetic" + "0" * 18)
 
             d1 = discovery.discover_project(root)
             self.assertFalse(d1["cache_hit"])
@@ -55,7 +55,7 @@ class TestAgentDeckCoreUnit(unittest.TestCase):
                 memory.ensure_project_memory("nova-dashboard", pb, run_discovery=True)
                 memory.memory_update(
                     "atlas-api", pa,
-                    last_session="Built endpoint; API_KEY=sk-1234567890abcdef1234567890",
+                    last_session="Built endpoint; API_KEY=" + "sk-" + "test" + "0" * 24,
                     decision="Use PostgreSQL",
                 )
                 sa = memory.memory_show("atlas-api", pa)

@@ -1,16 +1,16 @@
-# AgentDeck v0.1.0-beta — Clean-Environment Test Report (70 Scenarios)
+# AgentDeck v0.1.0-beta — Clean-Environment Test Report (83 Scenarios)
 
 All automated tests run in isolated temporary `HOME` and `XDG_*` directories with zero access to personal credentials, live `herdr-core` sockets, or `sudo`.
 
 ## Summary
 
-- **Total Scenarios:** 70
-- **`PASS_REAL`:** 29 (verified on real Linux/Fedora workstation, real `herdr-app check`, real `.tar.gz` + `.zip` archive extraction & install, and real multi-agent workflows)
-- **`PASS_AUTOMATED`:** 37 (verified via isolated `unittest` suites: 22 MCP + 8 Unit incl. 6 Start Leader & 6 Provider Independence cases + 1 Integration + 4 Installer + 5 Security)
+- **Total Scenarios:** 83
+- **`PASS_REAL`:** 38 (verified on real Linux/Fedora workstation, real `herdr-app check`, real `.tar.gz` + `.zip` archive extraction & install, and real multi-agent managed delegation + event-driven queue auto-sync workflows)
+- **`PASS_AUTOMATED`:** 41 (verified via isolated `unittest` suites: 22 MCP + 14 Unit incl. Managed Delegation, Event-Driven Queue Auto-Sync, Leader Guard, Delegation Mode, Start Leader & Provider Independence + 1 Integration + 4 Installer + 5 Security)
 - **`NOT_TESTED`:** 4 (interactive GPUI mouse clicks in overlays; independent `gitleaks`/`shellcheck`/`ruff` binaries not installed locally; GitHub-hosted CI runners pending push)
 - **`FAIL`:** 0
 
-## 70-Scenario Coverage Matrix
+## 83-Scenario Coverage Matrix
 
 | ID | Description | Test Method | Expected Result | Actual Result | Status | Evidence |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -84,3 +84,16 @@ All automated tests run in isolated temporary `HOME` and `XDG_*` directories wit
 | 68 | Memory Panel | `main.js` + `agentdeck memory show` | Displays memory + latest commit | Backend verified; overlay click not bot-automated | `NOT_TESTED` | Manual UI click |
 | 69 | Settings | `main.js` + `agentdeck settings` / `set-git-policy` | Global & Project Settings dialogs | Backend verified; overlay click not bot-automated | `NOT_TESTED` | Manual UI click |
 | 70 | Layout rollback | `herdr-app do layout.switch` | Switches cleanly back to previous layout | Verified on Fedora Workstation | `PASS_REAL` | Live Herdr Desktop check |
+| 71 | Persistent Leader bootstrap policy | Live `leader start` + `test_managed_delegation.py` | New Leader auto-receives policy & env vars without touching repo `AGENTS.md` | Leader acknowledged policy in Vietnamese; repo `AGENTS.md` untouched | `PASS_REAL` | Live E2E test project |
+| 72 | Natural-language Vietnamese chat delegation | Live `hc send` to Leader ("Bạn chỉ cần review, kêu Codex code đi") | Leader spawns managed Codex Worker via orchestrator (no `codex exec`) | Managed Worker spawned with verified labels & parent link | `PASS_REAL` | Live E2E test project |
+| 73 | Worker visibility & terminal focus | `status` + `hc get` + `herdr-app do agent.focus` | Worker has own terminal ID, parent, role, provider, task_id, RSS/CPU, focusable | `verified: true`, `agent.focus` returned `{"ok": true}` | `PASS_REAL` | Live E2E test project |
+| 74 | Real Codex Worker edit + MCP report | Live Codex Worker + `mcp-audit.jsonl` | Worker edits project files and delivers `report_to_parent` to Leader | `calc.py` & `test_calc.py` updated (2/2 unittest OK); MCP `delivered` | `PASS_REAL` | Live E2E test project |
+| 75 | Leader diff review, test verify & release | Live Leader after MCP report | Leader reviews `git diff`, runs tests, releases Worker & updates memory | Worker released (`state=finished`, history preserved), memory updated | `PASS_REAL` | Live E2E test project |
+| 76 | Session-only Leader CLI guard (no fallback) | `leader-guard/codex` & `leader-guard/agy` | Blocks direct `codex`/`agy` inside Leader (`AGENTDECK_ROLE=leader`) with exit 126 | Exit 126 + `direct_cli_blocked` logged; non-leader passes through | `PASS_REAL` | Live + `test_managed_delegation.py` |
+| 77 | Delegation Mode persistence & isolation | `project set-delegation` + `test_managed_delegation.py` | Per-project `auto`/`leader-only`/`delegate-first`/`review-only` stored independently | Two projects maintain independent modes & providers | `PASS_REAL` | Live + `test_managed_delegation.py` |
+| 78 | `leader-only` technical rejection | Live `worker start` in `leader-only` mode | Orchestrator refuses Worker spawn with exit 3 | Exit 3 `delegation_mode_disallows_worker: leader-only` | `PASS_REAL` | Live + `test_managed_delegation.py` |
+| 79 | `eco` profile technical rejection | Live `worker start --profile eco` | Orchestrator refuses Worker spawn with exit 3 | Exit 3 `profile_disallows_worker (eco)` | `PASS_REAL` | Live + `test_managed_delegation.py` |
+| 80 | `balanced` max 1 Worker + Queue | Live `worker start` x2 under `balanced` | 1st Worker spawns, 2nd Worker queued (exit 2) | W1 verified, W2 queued (`queued: true`) | `PASS_REAL` | Live + `test_managed_delegation.py` |
+| 81 | `performance` 2 parallel Workers | `test_managed_delegation.py` | Allows 2 concurrent Workers when global cap permits | 2nd Worker spawned with `implementation_provider=codex`, `verified: true` | `PASS_AUTOMATED` | `test_leader_only_blocks_worker_and_profiles_enforce_slots` |
+| 82 | Public defaults remain safe (`auto`) | `tests/security` + `defaults/config.json` | Public default `default_delegation_mode=auto`, `implementation_provider=auto` | Verified in `defaults/config.json` and security tests | `PASS_AUTOMATED` | `test_public_defaults_are_safe` |
+| 83 | Event-driven Queue auto-sync & duplicate-dispatch lock | Live `hc kill` without manual `sync` + `test_managed_delegation.py` | Singleton `queue watch` over `hc events` auto-dispatches on crash/exit, exits when empty, `flock` prevents duplicates | Auto-dispatched queued Worker without manual `sync`; 4 concurrent threads dispatched once; 0 idle watchers | `PASS_REAL` | Live E2E + `test_queue_lock_prevents_duplicate_dispatch_and_watcher_drains_on_event` |

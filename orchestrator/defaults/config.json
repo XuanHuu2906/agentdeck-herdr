@@ -1,6 +1,7 @@
 {
   "version": "0.1.0-beta",
   "default_profile": "balanced",
+  "default_delegation_mode": "auto",
   "limits": {
     "max_active_agents": 4,
     "max_active_projects": 2,
@@ -16,7 +17,8 @@
     "ttl_seconds": 600
   },
   "defaults": {
-    "max_report_chars": 200
+    "max_report_chars": 200,
+    "implementation_provider": "auto"
   },
   "mcp": {
     "auto_reporting": false

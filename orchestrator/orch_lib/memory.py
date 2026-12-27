@@ -21,6 +21,8 @@ from .storage import (
 
 PROJECTS_MEM_ROOT = paths.data_dir() / "projects"
 MAX_MD_BYTES = 32768
+DELEGATION_MODES = ("auto", "leader-only", "delegate-first", "review-only")
+IMPL_PROVIDERS = ("auto", "codex", "antigravity")
 
 
 def stable_project_id(project_path: Path) -> str:
@@ -60,7 +62,13 @@ def project_memory_dir(project_id: str) -> Path:
     return PROJECTS_MEM_ROOT / project_id
 
 
-def default_project_config(name: str, path: Path, profile: str = "balanced") -> dict[str, Any]:
+def default_project_config(
+    name: str,
+    path: Path,
+    profile: str = "balanced",
+    delegation_mode: str = "auto",
+    implementation_provider: str = "auto",
+) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "project_id": stable_project_id(path),
@@ -69,6 +77,8 @@ def default_project_config(name: str, path: Path, profile: str = "balanced") -> 
         "default_leader": "antigravity",
         "preferred_providers": {},
         "default_profile": profile,
+        "delegation_mode": delegation_mode if delegation_mode in DELEGATION_MODES else "auto",
+        "implementation_provider": implementation_provider if implementation_provider in IMPL_PROVIDERS else "auto",
         "allowed_roles": [
             "leader", "architect", "backend-developer", "frontend-developer",
             "ml-engineer", "code-reviewer", "tester", "devops-engineer",
@@ -84,6 +94,57 @@ def default_project_config(name: str, path: Path, profile: str = "balanced") -> 
         "pinned": False,
         "git_policy": {},
         "memory_settings": {"max_md_bytes": MAX_MD_BYTES, "auto_refresh_git": True},
+    }
+
+
+def get_project_delegation_policy(
+    name: str,
+    path: Path,
+    global_cfg: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Returns effective per-project delegation_mode and implementation_provider."""
+    ensure_project_memory(name, path, run_discovery=False)
+    pid = stable_project_id(path)
+    pdir = project_memory_dir(pid)
+    pcfg, _ = safe_load_json(pdir / "project.json", {})
+    g_mode = (global_cfg or {}).get("default_delegation_mode", "auto")
+    if g_mode not in DELEGATION_MODES:
+        g_mode = "auto"
+    g_impl = ((global_cfg or {}).get("defaults") or {}).get("implementation_provider", "auto")
+    if g_impl not in IMPL_PROVIDERS:
+        g_impl = "auto"
+    p_mode = pcfg.get("delegation_mode")
+    p_impl = pcfg.get("implementation_provider")
+    return {
+        "delegation_mode": p_mode if p_mode in DELEGATION_MODES else g_mode,
+        "implementation_provider": p_impl if p_impl in IMPL_PROVIDERS else g_impl,
+    }
+
+
+def set_project_delegation_policy(
+    name: str,
+    path: Path,
+    *,
+    delegation_mode: str | None = None,
+    implementation_provider: str | None = None,
+) -> dict[str, str]:
+    """Persists per-project delegation_mode and/or implementation_provider independently."""
+    ensure_project_memory(name, path, run_discovery=False)
+    pid = stable_project_id(path)
+    pdir = project_memory_dir(pid)
+    pcfg, _ = safe_load_json(pdir / "project.json", default_project_config(name, path))
+    if delegation_mode is not None:
+        if delegation_mode not in DELEGATION_MODES:
+            raise ValueError(f"Unknown delegation_mode '{delegation_mode}'. Allowed: {', '.join(DELEGATION_MODES)}")
+        pcfg["delegation_mode"] = delegation_mode
+    if implementation_provider is not None:
+        if implementation_provider not in IMPL_PROVIDERS:
+            raise ValueError(f"Unknown implementation_provider '{implementation_provider}'. Allowed: {', '.join(IMPL_PROVIDERS)}")
+        pcfg["implementation_provider"] = implementation_provider
+    atomic_write_json(pdir / "project.json", pcfg)
+    return {
+        "delegation_mode": pcfg.get("delegation_mode") or "auto",
+        "implementation_provider": pcfg.get("implementation_provider") or "auto",
     }
 
 

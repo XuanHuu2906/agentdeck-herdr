@@ -141,18 +141,18 @@ class TestProviderIndependenceSixCases(unittest.TestCase):
             with mock.patch.object(roles, "REGISTRY_FILE", rfile):
                 # 1. Codex-only user: can map worker roles to codex
                 roles.set_role_provider("frontend-developer", "codex", project="codex-only-proj")
-                backend, _, _ = self.orch._resolve_worker_backend("frontend-developer", "codex-only-proj")
-                self.assertEqual(backend, "codex-worker")
+                backend, _, prov1, _ = self.orch._resolve_worker_backend("frontend-developer", "codex-only-proj")
+                self.assertEqual((backend, prov1), ("codex-worker", "codex"))
 
                 # 2. Antigravity-only user: can map worker roles to antigravity
                 roles.set_role_provider("backend-developer", "antigravity", project="agy-only-proj")
-                backend2, _, _ = self.orch._resolve_worker_backend("backend-developer", "agy-only-proj")
-                self.assertEqual(backend2, "agy-worker")
+                backend2, _, prov2, _ = self.orch._resolve_worker_backend("backend-developer", "agy-only-proj")
+                self.assertEqual((backend2, prov2), ("agy-worker", "antigravity"))
 
                 # 3. Both providers: default mix works (backend->codex, frontend->antigravity)
-                b_be, _, _ = self.orch._resolve_worker_backend("backend-developer", "dual-proj")
-                b_fe, _, _ = self.orch._resolve_worker_backend("frontend-developer", "dual-proj")
-                self.assertEqual((b_be, b_fe), ("codex-worker", "agy-worker"))
+                b_be, _, p_be, _ = self.orch._resolve_worker_backend("backend-developer", "dual-proj")
+                b_fe, _, p_fe, _ = self.orch._resolve_worker_backend("frontend-developer", "dual-proj")
+                self.assertEqual((b_be, p_be, b_fe, p_fe), ("codex-worker", "codex", "agy-worker", "antigravity"))
 
                 # 4. No provider installed: doctor reports WARNING cleanly (no crash)
                 with mock.patch("shutil.which", side_effect=lambda name: None if name in ("agy", "codex", "claude") else "/usr/bin/" + name):

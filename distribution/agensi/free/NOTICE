@@ -1,0 +1,15 @@
+AgentDeck — Coding Orchestrator (Agensi Free Skill)
+Copyright 2026 AgentDeck Contributors
+
+This skill package is licensed under the Apache License, Version 2.0.
+See the LICENSE file in this package for the full license text.
+
+Source Provenance Notice:
+The deterministic helper scripts, role definitions, execution profiles,
+delegation modes, and workflow templates in this package are derived from the
+open-source AgentDeck project and rewritten as standalone, host-neutral,
+Python standard-library modules with zero external runtime dependencies.
+
+AgentDeck is not affiliated with, endorsed by, or developed by Agensi, Herdr,
+OpenAI, Google, Anthropic, or Apple. All third-party product names and
+trademarks belong to their respective owners.
